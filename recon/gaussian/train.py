@@ -64,8 +64,7 @@ def train(data, out, folder, image, settings):
     def prior(index):
         d = cv2.resize(depths[index], (w, h), interpolation=cv2.INTER_LINEAR)
         m = cv2.resize(good[index].astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST).astype(bool)
-        # No depth range: the loss is a per-frame correlation of inverse depths, so it does not depend on the unit,
-        # and a range in metres drops whole frames when the scale of the poses is only assumed.
+        # No depth range: a range in metres drops whole frames when the scale of the poses is only assumed.
         m &= np.isfinite(d) & (d > 0)
         return d, m
 

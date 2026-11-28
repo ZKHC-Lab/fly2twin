@@ -187,6 +187,25 @@ def test_matches_between_look_alike_places_do_not_drag_the_chain(scene):
     assert error(found, poses) < 0.005
 
 
+def test_loop_closure_made_of_bad_matches_only_leaves_the_chain(scene):
+    """The only pair is a match between two places 3.6 m apart: the chain cannot bend that far, the pair still
+    disagrees after the solve, and no camera may move.
+
+    Before 2026-11-28 the pair was reported as dropped while the trajectory kept the correction it had produced
+    (found by an independent review). A wrong pair the chain can bend to (1.7 m in this scene) still passes.
+    """
+    poses, windows, placed = scene
+    rng = np.random.default_rng(6)
+    false = room_links(poses, rng, 1, 3, pairs=1, shift=np.array([3.0, 0.0, 2.0]))
+    corrections, info = vggt.pose_graph(windows, placed, false)
+    assert info['pairs_dropped'] == len(false) and 'loop_closure_rejected' in info and 'loop_warning' in info
+    np.testing.assert_array_equal([c.scale for c in corrections], 1.0)
+    _, plain = vggt.frame_poses(windows, placed)
+    _, found = vggt.frame_poses(windows, placed, corrections)
+    np.testing.assert_allclose(found, plain, atol=1e-12)
+    assert info['pair_residual_median_after'] == info['pair_residual_median_before']
+
+
 def write_matches(path, poses, frames, scale, rng, count=200):
     """A minimal COLMAP database: keypoints of room points in `frames` (image pixels = depth grid * scale) and their matches."""
     world = np.concatenate([rng.uniform(ROOM[:, 0], ROOM[:, 1], (count, 3)) * [1, 1, 0] + [0, 0, ROOM[2, side]] for side in (0, 1)]
@@ -265,6 +284,104 @@ def test_a_match_to_a_shifted_copy_of_the_place_is_not_used(scene, tmp_path):
     assert links == [] and counts['candidates'] == 1 and counts['displaced'] + counts['inconsistent'] == 1
 
 
+def translating_cameras(tmp_path, turn_deg):
+    """Six cameras 0.2 apart along x looking at 50 points 3-5 away, the last one turned by up to `turn_deg`.
+
+    A COLMAP database with exact keypoints (true focal length 100) and all-pairs matches. Adapted from the
+    counterexample of the independent review of 2026-11-28.
+    """
+    import itertools
+
+    import cv2
+    import pycolmap as pc
+
+    pc.logging.minloglevel = 2
+    rng = np.random.default_rng(24)
+    P = np.c_[rng.uniform(-1, 1, (50, 2)), rng.uniform(3, 5, 50)]
+    poses = np.tile(np.eye(4), (6, 1, 1))
+    poses[:, 0, 3] = np.linspace(-0.5, 0.5, 6)
+    poses[:, 1, 3] = [0.1, 0.2, -0.1, 0.0, 0.2, -0.3]
+    for n, a in enumerate(np.radians(np.linspace(-turn_deg, turn_deg, 6))):
+        poses[n, :3, :3] = Rotation.from_euler('y', a).as_matrix()
+    images = tmp_path / 'images'
+    images.mkdir()
+    (tmp_path / 'work').mkdir()
+    names = [f'{n}.png' for n in range(6)]
+    rec = pc.Reconstruction()
+    camera = pc.Camera.create_from_model_id(1, pc.CameraModelId.SIMPLE_RADIAL, 100, 128, 128)
+    rec.add_camera_with_trivial_rig(camera)
+    matches = np.repeat(np.arange(50, dtype=np.uint32)[:, None], 2, axis=1)
+    with pc.Database.open(tmp_path / 'db') as db:
+        db.write_camera(camera, True)
+        db.write_rig(rec.rigs[1], True)
+        for n, name in enumerate(names):
+            cv2.imwrite(str(images / name), np.full((128, 128, 3), 127, np.uint8))
+            image = pc.Image(name=name, camera_id=1, image_id=n + 1)
+            rec.add_image_with_trivial_frame(image, pc.Rigid3d(np.linalg.inv(poses[n])[:3]))
+            db.write_frame(rec.frames[n + 1], True)
+            db.write_image(rec.images[n + 1], True)
+            cam = (P - poses[n, :3, 3]) @ poses[n, :3, :3]
+            db.write_keypoints(n + 1, (100 * cam[:, :2] / cam[:, 2:3] + 64).astype(np.float32))
+        for i, j in itertools.combinations(range(1, 7), 2):
+            db.write_matches(i, j, matches)
+            db.write_two_view_geometry(i, j, pc.TwoViewGeometry(config=pc.TwoViewGeometryConfiguration.CALIBRATED, inlier_matches=matches))
+    start = poses.copy()
+    start[:, :3, 3] += rng.normal(0, 0.01, (6, 3))
+    return start, names, P
+
+
+def test_a_camera_that_only_translates_does_not_get_a_runaway_focal_length(tmp_path):
+    """Without rotation the focal length and the depths can grow together at an unchanged reprojection error.
+
+    Free, the BA of this scene returns several times the true 100 px with under 0.1 px of reprojection error. With
+    the focal length fixed the features fit as well, so the data did not determine it and the fixed solution is used.
+    """
+    start, names, P = translating_cameras(tmp_path, turn_deg=0)
+    _, observations, camera, rounds, points, _, guard = vggt.refine(start, names, tmp_path / 'db', tmp_path / 'images', tmp_path / 'work', 0.02, 100.0, threads=1)
+    assert guard is not None and guard['focal_fixed'] and guard['self_calibrated_focal_over_vggt'] > 2
+    assert guard['self_calibrated_reprojection_mean_px'] < 0.1  # the runaway solution looked perfect
+    assert guard['fixed_focal_reprojection_mean_px'] < 1.2 * guard['self_calibrated_reprojection_mean_px'] + 0.02
+    assert camera.params[0] == pytest.approx(100.0) and (observations > 0).all()
+    assert np.median(points[:, 2]) == pytest.approx(np.median(P[:, 2]), rel=0.2)
+
+
+@pytest.mark.parametrize('model_focal', [125.0, 80.0])
+def test_a_depth_model_that_is_off_does_not_override_a_focal_length_the_features_determine(tmp_path, model_focal):
+    """The cameras turn, so the features fix the focal length; the depth model's estimate is 20-25% off. Fixing the
+    focal length there fits several times worse, so the self-calibrated 100 px stays (case found by the review of
+    the first version of the guard, which replaced it by the depth model's value)."""
+    start, names, P = translating_cameras(tmp_path, turn_deg=30)
+    _, _, camera, _, points, _, guard = vggt.refine(start, names, tmp_path / 'db', tmp_path / 'images', tmp_path / 'work', 0.02, model_focal, threads=1)
+    assert guard is not None and not guard['focal_fixed']
+    assert guard['fixed_focal_reprojection_mean_px'] > 3 * guard['self_calibrated_reprojection_mean_px']
+    assert camera.params[0] == pytest.approx(100.0, rel=0.02)
+    assert np.median(points[:, 2]) == pytest.approx(np.median(P[:, 2]), rel=0.05)
+
+
+def test_a_camera_that_turns_keeps_its_self_calibrated_focal_length(tmp_path):
+    """The opposite case: the same scene with the cameras turning, started 5% off, calibrates itself and is left alone."""
+    start, names, P = translating_cameras(tmp_path, turn_deg=30)
+    _, _, camera, _, points, _, guard = vggt.refine(start, names, tmp_path / 'db', tmp_path / 'images', tmp_path / 'work', 0.02, 105.0, threads=1)
+    assert guard is None
+    assert camera.params[0] == pytest.approx(100.0, rel=0.02)
+    assert np.median(points[:, 2]) == pytest.approx(np.median(P[:, 2]), rel=0.05)
+
+
+def test_a_window_file_of_other_frames_is_refused(tmp_path):
+    (tmp_path / 'K000').mkdir()
+    (tmp_path / 'windows.json').write_text(json.dumps(dict(windows=[dict(id='K000', idx=[10, 20], new=[10, 20])])))
+    arrays = dict(depth=np.ones((2, 4, 4, 1)), depth_conf=np.ones((2, 4, 4)), extrinsic=np.tile(np.eye(4)[:3], (2, 1, 1)), intrinsic=np.tile(np.eye(3), (2, 1, 1)))
+    np.savez(tmp_path / 'K000/prediction.npz', frame_ids=[20, 10], **arrays)
+    with pytest.raises(ValueError, match='stores other frames'):
+        vggt.load_windows(tmp_path)
+    from recon.depth.cache import load_windows
+
+    with pytest.raises(ValueError, match='Invalid prediction/window'):
+        load_windows(tmp_path, np.array([10, 20]), 4, 4)
+    np.savez(tmp_path / 'K000/prediction.npz', frame_ids=[10, 20], **arrays)
+    assert len(vggt.load_windows(tmp_path)) == 1 and len(load_windows(tmp_path, np.array([10, 20]), 4, 4)) == 1
+
+
 def test_start_camera_sets_every_focal_length_and_clears_distortion():
     pc = pytest.importorskip('pycolmap')
     radial = pc.Camera(model='SIMPLE_RADIAL', width=1920, height=1080, params=[2304.0, 960.0, 540.0, 0.3])
@@ -316,6 +433,75 @@ def test_up_direction_survives_a_pitched_camera():
         c2w[i, :3, 3] = [3 * np.sin(a), 0, 3 * np.cos(a)]
     _, report = speed_scale(c2w, (np.arange(n) * 0.1e9).astype(np.int64), 1.0)
     np.testing.assert_allclose(report['up_direction'], [0, -1, 0], atol=1e-6)  # world up is -y here (image y points down)
+
+
+def straight_walk(heading_deg, turn_deg=0.0, n=240, pitch_deg=-28.0, roll_deg=0.0, seed=0):
+    """A walk along +x with the camera at `heading_deg` about the vertical (swinging by up to `turn_deg`), pitched
+    down, the hand rolling it with a standard deviation of `roll_deg`. World up is -y."""
+    rng = np.random.default_rng(seed)
+    c2w = np.tile(np.eye(4), (n, 1, 1))
+    for i in range(n):
+        heading = np.radians(heading_deg + turn_deg * np.sin(2 * np.pi * i / n))
+        turn, pitch = Rotation.from_euler('y', heading), Rotation.from_euler('x', np.radians(pitch_deg))
+        c2w[i, :3, :3] = (turn * pitch * Rotation.from_euler('z', np.radians(roll_deg * rng.standard_normal()))).as_matrix()
+        c2w[i, :3, 3] = [0.02 * i, 0, 0]
+    return c2w, (np.arange(n) * 0.1e9).astype(np.int64)
+
+
+def up_error(report):
+    return float(np.degrees(np.arccos(np.clip(np.array(report['up_direction']) @ [0, -1, 0], -1, 1))))
+
+
+@pytest.mark.parametrize('heading', [30, 45, 60, 90, 135])
+def test_up_direction_of_a_walk_that_never_turns_comes_from_the_walking_direction(heading):
+    """All image x axes agree, so they define no up; before 2026-11-28 the answer was whatever the SVD returned
+    (90 degrees off at a heading of 30 degrees, found by an independent review). The walking direction settles it."""
+    from recon.poses.metric import speed_scale
+
+    _, report = speed_scale(*straight_walk(heading), 1.0)
+    np.testing.assert_allclose(report['up_direction'], [0, -1, 0], atol=1e-6)
+    assert not report['up_uncertain'] and report['up_from'] == 'image x axes and walking directions'
+
+
+@pytest.mark.parametrize('roll', [2, 4, 6, 10])
+def test_up_direction_of_a_forward_walk_is_not_taken_from_the_roll_of_the_hand(roll):
+    """Walking forward without turning, the hand rolling the camera: the x axes spread in a vertical plane, whose
+    normal is the walking direction. With 6 degrees of roll the first version of the fallback accepted that as up
+    (70 degrees off, found by its review); the walking directions are not perpendicular to it, which gives it away."""
+    from recon.poses.metric import speed_scale
+
+    for seed in range(3):
+        _, report = speed_scale(*straight_walk(90, pitch_deg=-20, roll_deg=roll, seed=seed), 1.0)
+        assert up_error(report) < 2 and report['up_from'] == 'image x axes and walking directions'
+
+
+def test_up_direction_of_a_sideways_walk_with_a_little_turning_still_comes_from_the_x_axes():
+    """The case the x axes alone get right and the fallbacks cannot: little turning, walking along the x axes."""
+    from recon.poses.metric import speed_scale
+
+    _, report = speed_scale(*straight_walk(0, turn_deg=5, pitch_deg=-20, roll_deg=1), 1.0)
+    assert report['up_from'] == 'image x axes' and not report['up_uncertain'] and up_error(report) < 5  # 3 degrees here
+
+
+def test_up_direction_of_a_sideways_walk_that_never_turns_is_the_image_up_and_marked_uncertain():
+    """Camera x axis along the walking direction: nothing in the trajectory fixes the pitch."""
+    from recon.poses.metric import speed_scale
+
+    _, report = speed_scale(*straight_walk(0), 1.0)
+    up = np.array(report['up_direction'])
+    assert report['up_uncertain'] and report['up_from'] == 'image up, orthogonal to the x axes'
+    assert abs(up[0]) < 1e-9 and np.degrees(np.arccos(up @ [0, -1, 0])) == pytest.approx(28.0, abs=1e-6)
+
+
+def test_up_direction_of_a_walk_that_turns_is_unchanged_by_the_fallback():
+    from recon.poses.metric import speed_scale
+
+    c2w, stamps = straight_walk(30, turn_deg=30)
+    _, report = speed_scale(c2w, stamps, 1.0)
+    _, _, Vt = np.linalg.svd(c2w[:, :3, 0])
+    assert not report['up_uncertain'] and report['up_from'] == 'image x axes'
+    np.testing.assert_allclose(np.abs(report['up_direction']), np.abs(Vt[-1]), atol=1e-12)
+    np.testing.assert_allclose(report['up_direction'], [0, -1, 0], atol=1e-6)
 
 
 def test_configuration_of_the_provider_and_its_scale():

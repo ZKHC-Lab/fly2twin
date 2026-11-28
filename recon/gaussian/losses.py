@@ -12,8 +12,12 @@ def inverse_depth_pearson(rendered, prior, mask):
     y = prior[mask].reciprocal()
     if x.numel() < 2:
         raise ValueError('Pearson loss needs at least two valid pixels')
-    x, y = x - x.mean(), y - y.mean()
-    return 1 - (x * y).sum() / (x.square().sum() * y.square().sum()).sqrt().clamp_min(1e-12)
+    mx, my = x.mean(), y.mean()
+    x, y = x - mx, y - my
+    # A variance floor of (1e-4 of the mean)^2 per pixel: without it a side that is constant over the mask gives
+    # 0 / 0 and a NaN gradient; a normal frame's variance is many orders above the floor.
+    floor = 1e-8 * x.numel()
+    return 1 - (x * y).sum() / ((x.square().sum() + floor * mx.detach() ** 2) * (y.square().sum() + floor * my**2)).sqrt()
 
 
 def log_depth_l1(rendered, prior, mask):

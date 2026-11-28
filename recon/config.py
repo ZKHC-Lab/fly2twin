@@ -26,7 +26,16 @@ KEYS = _keys(
     'dependency_revision',
     normalization=_keys('normalization_center', 'meters_per_unit', 'scene_scale'),
     extract=_keys(
-        'target_frames', 'min_frames', 'long_edge', 'scan_width', 'quality', 'hdr', 'train_subset', 'sfm_multiple'
+        'target_frames',
+        'min_frames',
+        'long_edge',
+        'scan_width',
+        'quality',
+        'hdr',
+        'train_subset',
+        'sfm_multiple',
+        'motion_step',
+        'max_frames',
     ),
     sfm=_keys(
         'camera_model',

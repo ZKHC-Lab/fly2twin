@@ -172,6 +172,11 @@ def test_losses_cpu_gradient():
     assert torch.isfinite(x.grad).all()
     a = anisotropy(torch.log(torch.tensor([[1.0, 1, 20], [1.0, 1, 1]])))
     assert abs(float(a) - 5) < 1e-5
+    for rendered, prior in (([1.0, 2.0], [2.0, 2.0]), ([2.0, 2.0], [1.0, 2.0])):  # one side constant over the mask
+        x = torch.tensor(rendered, requires_grad=True)
+        loss = inverse_depth_pearson(x, torch.tensor(prior), torch.ones(2, dtype=torch.bool))
+        loss.backward()
+        assert float(loss) == pytest.approx(1.0) and torch.isfinite(x.grad).all() and float(x.grad.abs().max()) < 1e5
 
 
 def test_log_depth_loss_sees_a_rescaled_frame_and_pearson_does_not():

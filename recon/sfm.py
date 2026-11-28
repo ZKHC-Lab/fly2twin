@@ -17,6 +17,8 @@ DEFAULTS = dict(
     vggt=dict(camera_model='SIMPLE_RADIAL', threads=8, loop_keyframes=60),
     colmap=dict(camera_model='OPENCV', threads=4, loop_keyframes=0),
 )
+# Arrays of the prepared inputs with one row per frame (recon.pipeline.prepare).
+PER_FRAME = ('frame_ids', 'timestamp_ns', 'K', 'blur', 'c2w')
 SETTINGS = dict(
     focal_factor=1.2,
     overlap=20,
@@ -87,7 +89,8 @@ def health(c2w, frame_ids):
 def registered_only(data, manifest, names, kept):
     """The prepared arrays, manifest rows and image names of the frames whose image name is in `kept`."""
     keep = np.array([name in kept for name in names], bool)
-    data = {k: (v[keep] if isinstance(v, np.ndarray) and len(v) == len(keep) else v) for k, v in data.items()}
+    # Only the arrays that hold one row per prepared frame; another array of the same length is left alone.
+    data = {k: (v[keep] if k in PER_FRAME and isinstance(v, np.ndarray) and len(v) == len(keep) else v) for k, v in data.items()}
     manifest = dict(manifest, frames=[row for row, ok in zip(manifest['frames'], keep) if ok])
     return data, manifest, [name for name, ok in zip(names, keep) if ok]
 

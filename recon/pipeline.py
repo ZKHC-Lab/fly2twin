@@ -69,6 +69,17 @@ def fingerprint(cfg):
             continue
         h.update(('recon_core/' + relative.as_posix()).encode())
         h.update(source_digest(path).encode())
+    # The depth model's code is not part of these packages: without it, replacing the inference code under
+    # depth.omega_source would leave the fingerprint, and with it the cached stages, unchanged.
+    depth = cfg.get('depth', {})
+    if 'weights' in depth or 'omega_source' in depth:
+        omega = Path(depth.get('omega_source', Path(__file__).resolve().parents[1] / 'third_party' / 'vggt-omega'))
+        sources = sorted(p for p in omega.rglob('*.py') if 'tests' not in p.relative_to(omega).parts)
+        if not sources:
+            raise FileNotFoundError(f'No depth model code under {omega} (depth.omega_source)')
+        for path in sources:
+            h.update(('omega/' + path.relative_to(omega).as_posix()).encode())
+            h.update(source_digest(path).encode())
     return h.hexdigest()
 
 

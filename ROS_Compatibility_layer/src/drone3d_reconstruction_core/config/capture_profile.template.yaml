@@ -37,8 +37,8 @@ pose_time_offset_ms: 0.0
 # body moved keyframe_min_translation_m or turned keyframe_min_rotation_deg since
 # the last written frame, or after keyframe_max_interval_sec (hover). Both
 # thresholds 0 disables the gate. Frames are first sampled uniformly in time at
-# the goal sample rate. The bag replay profile uses 0.15 m / 8 deg / 2 s; the NX
-# bench profile leaves the gate off.
+# the goal sample rate. The bag replay profile and the NX bench profile both use
+# 0.15 m / 8 deg / 2 s.
 keyframe_min_translation_m: 0.0
 keyframe_min_rotation_deg: 0.0
 keyframe_max_interval_sec: 2.0

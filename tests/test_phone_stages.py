@@ -110,6 +110,66 @@ def test_frame_passthrough_switch_follows_the_ffmpeg_version(monkeypatch, line, 
     assert extract.passthrough() == [flag, 'passthrough']
 
 
+def test_frame_count_follows_the_motion_of_the_whole_video():
+    from recon.video.extract_frames import frames_for_motion
+
+    # 900 frames moving 0.4% of the width each: 3.6 widths. A 5% step asks for 72 frames; the floor is 90.
+    count, report = frames_for_motion(np.full(900, 0.004), 0.05, 90, 6000)
+    assert report['frames_for_this_step'] == 72 and count == 90 and not report['capped']
+    assert report['total_motion_frame_widths'] == pytest.approx(3.6)
+    # Five times the motion: 360 frames; with a cap of 200, 200 and a note.
+    count, report = frames_for_motion(np.full(900, 0.02), 0.05, 90, 6000)
+    assert count == 360 and report['frames'] == 360 and not report['capped']
+    count, report = frames_for_motion(np.full(900, 0.02), 0.05, 90, 200)
+    assert count == 200 and report['capped']
+    # A cap below the count without a step does not take frames away.
+    count, report = frames_for_motion(np.full(900, 0.02), 0.05, 90, 50)
+    assert count == 90 and report['capped']
+    # Frames that could not be followed count as median motion; a still video keeps the floor.
+    unknown = np.full(900, 0.02)
+    unknown[100:400] = np.nan
+    count, report = frames_for_motion(unknown, 0.05, 90, 6000)
+    assert count == 360 and report['untracked_frames'] == 300
+    assert frames_for_motion(np.zeros(900), 0.05, 90, 6000)[0] == 90
+
+
+@pytest.mark.skipif(not shutil.which('ffmpeg'), reason='needs ffmpeg')
+def test_extract_with_a_motion_step_changes_the_count_not_the_placement(tmp_path):
+    """The synthetic phone video moves 2.45% of its width per frame over 40 frames: about one frame width in all."""
+    import phone_scene
+    from recon.video.extract_frames import extract_frames
+
+    video = phone_scene.write_video(tmp_path)
+    common = dict(min_frames=1, sfm_multiple=1, long_edge=160, scan_width=160)
+    # A 5% step asks for about 20 frames where 5 were the floor: the 20 are the sharpest of 20 equal time bins.
+    extract_frames(video, tmp_path / 'more', target_frames=5, motion_step=0.05, **common)
+    more = json.loads((tmp_path / 'more/extract.json').read_text())
+    assert more['decoded_frames'] == 40 and 18 <= more['selected_frames'] <= 21
+    assert more['motion']['frames'] == more['selected_frames'] == more['motion']['frames_for_this_step']
+    assert 0.9 < more['motion']['total_motion_frame_widths'] < 1.1 and 'number from the image motion' in more['selection']
+    assert 0.04 < more['motion']['motion_between_kept_frames_p50_p90_max'][0] < 0.06
+    extract_frames(video, tmp_path / 'plain', target_frames=more['selected_frames'], **common)
+    plain = json.loads((tmp_path / 'plain/extract.json').read_text())
+    assert [r['frame'] for r in more['frames']] == [r['frame'] for r in plain['frames']] and plain['motion'] is None
+    # A step the video does not reach: exactly the frames of the same call without the step.
+    extract_frames(video, tmp_path / 'floor', target_frames=10, motion_step=0.5, **common)
+    extract_frames(video, tmp_path / 'ten', target_frames=10, **common)
+    floor, ten = (json.loads((tmp_path / name / 'extract.json').read_text()) for name in ('floor', 'ten'))
+    assert [r['frame'] for r in floor['frames']] == [r['frame'] for r in ten['frames']] and floor['motion']['frames'] == 10
+    with pytest.raises(ValueError, match='motion_step'):
+        extract_frames(video, tmp_path / 'bad', motion_step=3)
+    for bad in (0, True, 2.5):
+        with pytest.raises(ValueError, match='max_frames'):
+            extract_frames(video, tmp_path / 'bad', motion_step=0.05, max_frames=bad)
+    with pytest.raises(ValueError, match='motion_step'):
+        extract_frames(video, tmp_path / 'bad', motion_step='0.05')
+    # A video shorter than the count asked for: the report gives the frames there are.
+    extract_frames(video, tmp_path / 'all', target_frames=5, motion_step=0.005, **common)
+    every = json.loads((tmp_path / 'all/extract.json').read_text())
+    assert every['selected_frames'] == 40 == every['motion']['frames'] and every['motion']['frames_for_this_step'] > 100
+
+
+
 @pytest.mark.skipif(not shutil.which('ffmpeg'), reason='needs ffmpeg')
 def test_extract_indices_follow_decoder_frames_across_timestamp_gap(tmp_path):
     """60 frames with a 5-frame timestamp gap: a constant-rate scan would see 64 and select frames that do not exist."""

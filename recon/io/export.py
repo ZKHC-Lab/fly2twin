@@ -7,7 +7,7 @@ from .presentation import PREVIEW_WARNING, camera_records, capture_corridor, req
 
 def scene_up(root):
     """Source-world up direction: for image-only scenes the fitted floor normal (scale from an assumed camera
-    height) or the median image-up direction (scale from an assumed speed), from pose/report.json
+    height) or the direction the image x axes turn about (scale from an assumed speed), from pose/report.json
     scale_assumption; otherwise +Z."""
     from pathlib import Path
     import json

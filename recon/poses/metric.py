@@ -3,6 +3,13 @@
 import numpy as np
 
 
+# Thresholds of walk_up, on the singular values of the stacked image x axes. Eleven phone videos gave a second /
+# first ratio of 0.64-0.93 and a third / second ratio of 0.06-0.25, with the walking directions at a median |cosine|
+# of 0.02-0.16 to the result (0.30 for one filmed standing in place); one filmed looking down at the floor gave
+# 0.26, 0.57 and 0.59: its x axes do not give an up, and its result changed by 63 degrees with this function and is
+# marked uncertain (2026-11-28). UP_STRONG_TURN 0.3 would need about 17 degrees of roll jitter to be met by roll alone.
+UP_STRONG_TURN, UP_MAX_RATIO, UP_WALK_COSINE, UP_MIN_SPREAD = 0.3, 0.35, 0.34, 0.1
+
 def camera_height_scale(c2w, points, camera_height_m):
     """Fit the floor plane and return SfM-to-assumed-metres scale and diagnostics."""
     centers = c2w[:, :3, 3]
@@ -70,6 +77,44 @@ def camera_height_scale(c2w, points, camera_height_m):
     return scale, plane
 
 
+def walk_up(c2w, steps):
+    """Up direction of a hand-held walk and how it was found: (unit vector, record).
+
+    Up is the direction the image x axes turn about: across a walk it stays put while the pitch varies, so it is
+    the direction no x axis has a component in. That needs a camera that turns. On a walk that keeps one heading
+    all x axes agree and the direction is not defined by them (an independent review measured 90 degrees off on
+    a straight synthetic walk, 2026-11-28); and when the little spread there is comes from the hand rolling the
+    camera, the x axes span a vertical plane and the answer is the walking direction (70 degrees off with 6
+    degrees of roll, a second review the same day). So:
+
+    1. x axes that span a plane well (second singular value at least UP_STRONG_TURN of the first, third at most
+       UP_MAX_RATIO of the second) decide alone, as before. Eleven of twelve phone videos are here.
+    2. x axes that span a plane weakly decide only if the walking directions `steps` are perpendicular to the
+       result (median |cosine| under UP_WALK_COSINE), which the roll case fails.
+    3. Otherwise the walking directions are stacked onto the x axes: both lie in the horizontal plane on level
+       ground.
+    4. If those run along the x axes too (walking sideways without turning), the image-up direction made
+       orthogonal to the x axes is all that is left; the pitch of the camera then goes into the result, and it is
+       marked uncertain.
+    """
+    x = c2w[:, :3, 0]
+    image_up = -np.median(c2w[:, :3, 1], axis=0)
+    d = steps / np.maximum(np.linalg.norm(steps, axis=1, keepdims=True), 1e-12)
+    _, s, Vt = np.linalg.svd(x)
+    planar = s[1] > 0.02 * s[0] and s[2] <= UP_MAX_RATIO * s[1]
+    across = float(np.median(np.abs(d @ Vt[-1])))
+    record = dict(up_from='image x axes', up_uncertain=False, x_axis_singular_ratios=[float(s[1] / s[0]), float(s[2] / max(s[1], 1e-12))], walking_direction_cosine=across)
+    up = Vt[-1]
+    if not (planar and (s[1] >= UP_STRONG_TURN * s[0] or across < UP_WALK_COSINE)):
+        _, s2, Vt2 = np.linalg.svd(np.concatenate([x, d * np.sqrt(len(x) / len(d))]))
+        if s2[1] >= UP_MIN_SPREAD * s2[0] and s2[2] <= UP_MAX_RATIO * s2[1]:
+            up, record['up_from'] = Vt2[-1], 'image x axes and walking directions'
+        else:
+            up = image_up - (image_up @ Vt[0]) * Vt[0]
+            up, record['up_from'], record['up_uncertain'] = up / np.linalg.norm(up), 'image up, orthogonal to the x axes', True
+    return (up if up @ image_up > 0 else -up), record
+
+
 def speed_scale(c2w, timestamp_ns, speed_mps, stretch=30):
     """Scale that makes the median speed of the moving stretches equal `speed_mps`, and diagnostics.
 
@@ -88,12 +133,12 @@ def speed_scale(c2w, timestamp_ns, speed_mps, stretch=30):
     if not moving.any() or not np.median(speeds[moving]) > 0:
         raise ValueError('speed scale needs a moving camera')
     scale = speed_mps / float(np.median(speeds[moving]))
-    # Up is the direction the image x axes turn about: across a walk it stays put while the pitch varies.
-    _, _, Vt = np.linalg.svd(c2w[:, :3, 0])
-    up = Vt[-1] if Vt[-1] @ -np.median(c2w[:, :3, 1], axis=0) > 0 else -Vt[-1]
+    steps = centers[starts + stretch] - centers[starts]
+    up, up_source = walk_up(c2w, steps[moving])
     return scale, dict(
         assumed_median_speed_mps=speed_mps,
         up_direction=up.tolist(),
+        **up_source,
         measured=False,
         sfm_units_to_assumed_meters=scale,
         moving_stretches=int(moving.sum()),

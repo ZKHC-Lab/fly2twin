@@ -3,8 +3,14 @@ protocol: phone
 video: scene/video.MOV
 output: ../../outputs/phone_b0
 extract:
-  # 400 x 3 = 1200 equal timeline bins, sharpest frame per bin (no motion criterion);
-  # poses and training use the same frames. Frames are always scaled to long_edge.
+  # Equal timeline bins, sharpest frame per bin; poses and training use the same frames. At least
+  # 400 x 3 = 1200 bins; more when the image motion of the whole video, divided by motion_step (a
+  # fraction of the frame width between kept frames), asks for more, up to max_frames. A 430 s walk
+  # through an office gets 2311 frames, a video of up to about 200 s the 1200. Pose and training time
+  # and host memory grow with the number of frames (10 GB at 1200, 17 GB at 2311, 24 GB at 3864).
+  # Frames are always scaled to long_edge.
+  motion_step: 0.05
+  max_frames: 4000
   target_frames: 400
   min_frames: 200
   sfm_multiple: 3

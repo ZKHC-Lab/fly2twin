@@ -95,11 +95,12 @@ def test_registered_only_keeps_matching_rows():
     from recon.sfm import registered_only
 
     names = [f'{i:08d}.jpg' for i in range(5)]
-    data = dict(frame_ids=np.array([10, 20, 30, 40, 50]), blur=np.arange(5) > 2, K=np.zeros((5, 3, 3)), other=np.zeros(3))
+    # `points` happens to have as many rows as there are frames: it is not a per-frame array and must stay whole.
+    data = dict(frame_ids=np.array([10, 20, 30, 40, 50]), blur=np.arange(5) > 2, K=np.zeros((5, 3, 3)), other=np.zeros(3), points=np.arange(15.0).reshape(5, 3))
     manifest = dict(resolution=[4, 3], frames=[dict(frame_id=int(f), path=f'{f}.jpg') for f in data['frame_ids']])
     kept, rows, left = registered_only(data, manifest, names, {names[0], names[1], names[3], names[4]})
     assert kept['frame_ids'].tolist() == [10, 20, 40, 50] and kept['blur'].tolist() == [False, False, True, True]
-    assert kept['K'].shape == (4, 3, 3) and kept['other'].shape == (3,)
+    assert kept['K'].shape == (4, 3, 3) and kept['other'].shape == (3,) and kept['points'].shape == (5, 3)
     assert [r['frame_id'] for r in rows['frames']] == [10, 20, 40, 50] and rows['resolution'] == [4, 3]
     assert left == [names[0], names[1], names[3], names[4]] and len(manifest['frames']) == 5
 

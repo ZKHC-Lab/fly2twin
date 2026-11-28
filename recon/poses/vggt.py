@@ -38,6 +38,13 @@ PAIR_WEIGHT = 10.0  # a matched frame pair counts as this many independent resid
 CHAIN_SIGMA = (0.02, 0.5, 0.02)  # consecutive windows: relative scale, rotation (deg), position / depth
 CHAIN_DRIFT = 0.03  # a pair may sit this fraction of the chained path between its frames away from itself
 PRIOR_FRACTION = 0.003  # position prior of the BA as a fraction of the path length
+# A self-calibrated focal length within this fraction of the depth model's estimate is accepted as it is. On 21 runs
+# of 12 phone videos the ratio was 0.947-1.003 (2026-11-28); a camera that only translates drifted to several times
+# the truth in a synthetic case. Outside it, the BA is repeated with the focal length fixed, and the fixed solution
+# is used when its reprojection error is at most FOCAL_FIT_RATIO times the free one plus FOCAL_FIT_SLACK_PX
+# (synthetic: 1.05 times when the camera only translates, 5-10 times when it turns and the depth model is 20% off).
+FOCAL_TOLERANCE = 0.15
+FOCAL_FIT_RATIO, FOCAL_FIT_SLACK_PX = 1.2, 0.02
 
 
 def mean_rotation(rotations):
@@ -64,6 +71,8 @@ def load_windows(folder):
         with np.load(folder / win['id'] / 'prediction.npz', allow_pickle=False) as z:
             E = z['extrinsic'].astype(np.float64)
             depth, conf, K = z['depth'][..., 0], z['depth_conf'], z['intrinsic'].astype(np.float64)
+            if 'frame_ids' in z.files and z['frame_ids'].tolist() != list(win['idx']):
+                raise ValueError(f"Window {win['id']} stores other frames than windows.json lists for it")
         vR = E[:, :, :3].transpose(0, 2, 1)
         windows.append(
             dict(
@@ -151,6 +160,9 @@ def lift(win, placement, n, uv):
     )
     ok &= (patch.max(0) - patch.min(0)) / np.maximum(d, 1e-9) < 0.05  # not on a depth edge
     K = win['K'][n]
+    # Rays in the feature convention (pixel centres at +0.5). The model's own unprojection takes the pixel index as
+    # the coordinate, half a depth pixel away (0.1% of the width). Measured 2026-11-28 on the synthetic reference:
+    # either choice gives the same pose error (2.7 mm, 0.22-0.25 deg), so this is left as it was.
     cam = np.c_[(uv[:, 0] - K[0, 2]) / K[0, 0], (uv[:, 1] - K[1, 2]) / K[1, 1], np.ones(len(uv))] * d[:, None]
     s, A, t = placement
     return s * (cam @ win['vR'][n].T + win['vc'][n]) @ A.T + t, s * d, ok
@@ -315,11 +327,19 @@ def pose_graph(windows, placed, links, loss_scale=3.0, chain_sigma=CHAIN_SIGMA):
         x, solved = solve(x, links)
         info['solves'].append(solved)
         keep = medians(x, links) <= loss_scale
-        if not keep.all() and keep.any():
+        if not keep.any():
+            # Not one pair agrees with the solution it produced: the corrections come from bad matches only.
+            # Keep the chain as it was (found by an independent review, 2026-11-28).
+            x, rejected, links = np.zeros_like(x), links, []
+            info['loop_closure_rejected'] = info['loop_warning'] = 'no matched pair within the residual limit after the solve; chain kept'
+            info['pair_residual_median_after'] = float(np.median(medians(x, rejected)))  # against the kept chain
+        elif not keep.all():
             links = [link for link, ok in zip(links, keep) if ok]
             x, solved = solve(x, links)
             info['solves'].append(solved)
-        info.update(pairs_dropped=int((~keep).sum()), pair_residual_median_after=float(np.median(medians(x, links))))
+        info.update(pairs_dropped=int((~keep).sum()))
+        if links:
+            info['pair_residual_median_after'] = float(np.median(medians(x, links)))
     cs = corrections(x)
     turn = [float(np.degrees(np.linalg.norm(Rotation.from_matrix(c.R).as_rotvec()))) for c in cs]
     info.update(scale_corrections=[round(c.scale, 4) for c in cs], rotation_corrections_deg=[round(a, 3) for a in turn])
@@ -364,64 +384,102 @@ def start_camera(camera, focal):
 def refine(c2w, names, database, images, out, sigma, focal, threads=4):
     """Feature BA from the tracked poses with a self-calibrated shared camera, on `threads` threads.
 
-    Returns (c2w, observations per frame, camera, rounds, points xyz, point colours).
+    Three rounds of triangulation (16, 8, 4 px) and a BA with a position prior of `sigma` on every camera centre,
+    focal length and distortion free. A camera that only translates leaves the focal length undetermined: it and
+    the depths can grow together at an unchanged reprojection error, and the position prior does not hold the
+    points. So when a focal length comes out further than FOCAL_TOLERANCE from `focal` (the depth model's estimate),
+    the three rounds are run again with the focal length fixed at `focal`. If that fits the features about as well
+    (reprojection error within FOCAL_FIT_RATIO), the data did not determine the focal length and the fixed solution
+    is used; if it fits clearly worse, the features did determine it, the depth model was the one that was off,
+    and the self-calibrated solution stays. The returned guard record says which.
+
+    Returns (c2w, observations per frame, camera, rounds, points xyz, point colours, guard record or None).
     """
     import pycolmap as pc
     from .options import ba_options, known_model, pipeline_options
 
     data = dict(c2w_L=c2w, image_names=names)
-    rec = known_model(data, database)
-    for camera in rec.cameras.values():
-        camera.params = start_camera(camera, focal)
     lookup = {name: i for i, name in enumerate(names)}
-    priors = [
-        pc.PosePrior(
-            pose_prior_id=im.image_id,
-            corr_data_id=im.data_id,
-            position=c2w[lookup[im.name], :3, 3],
-            position_covariance=np.eye(3) * sigma**2,
-            coordinate_system=pc.PosePriorCoordinateSystem.CARTESIAN,
-        )
-        for im in rec.images.values()
-    ]
-    options_ba = ba_options()
-    options_ba.refine_focal_length = options_ba.refine_extra_params = True
-    options_ba.ceres.solver_options.num_threads = threads
-    rounds = []
-    for iteration, threshold in enumerate((16.0, 8.0, 4.0), 1):
-        options = pipeline_options()
-        options.num_threads = options.mapper.num_threads = threads
-        tri = options.triangulation
-        tri.merge_max_reproj_error = tri.complete_max_reproj_error = threshold
-        angular = float(np.degrees(np.arctan(threshold / focal)))
-        tri.create_max_angle_error = tri.continue_max_angle_error = tri.re_max_angle_error = angular
-        options.mapper.filter_max_reproj_error = threshold
-        work = out / f'round{iteration}'
-        work.mkdir()
-        rec = pc.triangulate_points(rec, database, images, work, clear_points=False, options=options, refine_intrinsics=False)
-        config = pc.BundleAdjustmentConfig()
-        for image_id in rec.reg_image_ids():
-            config.add_image(image_id)
-        adjuster = pc.create_pose_prior_bundle_adjuster(options_ba, pc.PosePriorBundleAdjustmentOptions(), config, priors, rec)
-        summary = adjuster.solve()
-        del adjuster
-        if not summary.is_solution_usable():
-            raise RuntimeError(f'Bundle adjustment returned an unusable solution in round {iteration}')
-        filtered = pc.ObservationManager(rec).filter_all_points3D(threshold, 1.5)
-        rec.update_point_3d_errors()
-        camera = next(iter(rec.cameras.values()))
-        rounds.append(
-            dict(
-                round=iteration,
-                threshold_px=threshold,
-                points=rec.num_points3D(),
-                filtered_observations=int(filtered),
-                reprojection_mean_px=rec.compute_mean_reprojection_error(),
-                camera_params=np.array(camera.params).tolist(),
+
+    def solve(free_focal, label):
+        rec = known_model(data, database)
+        for camera in rec.cameras.values():
+            camera.params = start_camera(camera, focal)
+        priors = [
+            pc.PosePrior(
+                pose_prior_id=im.image_id,
+                corr_data_id=im.data_id,
+                position=c2w[lookup[im.name], :3, 3],
+                position_covariance=np.eye(3) * sigma**2,
+                coordinate_system=pc.PosePriorCoordinateSystem.CARTESIAN,
             )
+            for im in rec.images.values()
+        ]
+        options_ba = ba_options()
+        options_ba.refine_focal_length, options_ba.refine_extra_params = free_focal, True
+        options_ba.ceres.solver_options.num_threads = threads
+        rounds = []
+        for iteration, threshold in enumerate((16.0, 8.0, 4.0), 1):
+            options = pipeline_options()
+            options.num_threads = options.mapper.num_threads = threads
+            tri = options.triangulation
+            tri.merge_max_reproj_error = tri.complete_max_reproj_error = threshold
+            angular = float(np.degrees(np.arctan(threshold / focal)))
+            tri.create_max_angle_error = tri.continue_max_angle_error = tri.re_max_angle_error = angular
+            options.mapper.filter_max_reproj_error = threshold
+            work = out / f'{label}{iteration}'
+            work.mkdir()
+            rec = pc.triangulate_points(rec, database, images, work, clear_points=False, options=options, refine_intrinsics=False)
+            config = pc.BundleAdjustmentConfig()
+            for image_id in rec.reg_image_ids():
+                config.add_image(image_id)
+            adjuster = pc.create_pose_prior_bundle_adjuster(options_ba, pc.PosePriorBundleAdjustmentOptions(), config, priors, rec)
+            summary = adjuster.solve()
+            del adjuster
+            if not summary.is_solution_usable():
+                raise RuntimeError(f'Bundle adjustment returned an unusable solution in round {iteration}')
+            filtered = pc.ObservationManager(rec).filter_all_points3D(threshold, 1.5)
+            rec.update_point_3d_errors()
+            camera = next(iter(rec.cameras.values()))
+            rounds.append(
+                dict(
+                    round=iteration,
+                    threshold_px=threshold,
+                    points=rec.num_points3D(),
+                    filtered_observations=int(filtered),
+                    reprojection_mean_px=rec.compute_mean_reprojection_error(),
+                    camera_params=np.array(camera.params).tolist(),
+                )
+            )
+            print(json.dumps(rounds[-1]), flush=True)
+            shutil.rmtree(work)
+        return rec, rounds
+
+    rec, rounds = solve(True, 'round')
+    camera = next(iter(rec.cameras.values()))
+    fitted = np.array(camera.params)[list(camera.focal_length_idxs())]
+    fitted = float(fitted[np.argmax(np.abs(np.log(fitted / focal)))])  # the one furthest from the start
+    guard = None
+    if abs(np.log(fitted / focal)) > np.log1p(FOCAL_TOLERANCE):
+        fixed_rec, fixed_rounds = solve(False, 'fixed')
+        free_error, fixed_error = rounds[-1]['reprojection_mean_px'], fixed_rounds[-1]['reprojection_mean_px']
+        undetermined = fixed_error <= FOCAL_FIT_RATIO * free_error + FOCAL_FIT_SLACK_PX
+        guard = dict(
+            self_calibrated_focal_px=fitted,
+            self_calibrated_focal_over_vggt=fitted / focal,
+            self_calibrated_reprojection_mean_px=free_error,
+            fixed_focal_reprojection_mean_px=fixed_error,
+            tolerance=FOCAL_TOLERANCE,
+            focal_fixed=bool(undetermined),
+            action=(
+                'the features fit as well with the focal length fixed at the depth model\'s estimate: fixed solution used'
+                if undetermined
+                else 'fixing the focal length fits the features clearly worse: self-calibrated solution kept'
+            ),
         )
-        print(json.dumps(rounds[-1]), flush=True)
-        shutil.rmtree(work)
+        print(json.dumps(dict(focal_guard=guard)), flush=True)
+        if undetermined:
+            rec, rounds = fixed_rec, fixed_rounds
     rec.extract_colors_for_all_images(str(images))
     poses = c2w.copy()
     observations = np.zeros(len(poses), np.int64)
@@ -430,7 +488,7 @@ def refine(c2w, names, database, images, out, sigma, focal, threads=4):
         observations[lookup[im.name]] = im.num_points3D
     points = np.array([p.xyz for p in rec.points3D.values()], np.float32).reshape(-1, 3)
     colors = (np.array([p.color for p in rec.points3D.values()], float).reshape(-1, 3) / 255).astype(np.float32)
-    return poses, observations, next(iter(rec.cameras.values())), rounds, points, colors
+    return poses, observations, next(iter(rec.cameras.values())), rounds, points, colors, guard
 
 
 def reconstruct(data, manifest, out, settings, depth_settings):
@@ -464,7 +522,7 @@ def reconstruct(data, manifest, out, settings, depth_settings):
     path = float(np.linalg.norm(np.diff(tracked[:, :3, 3], axis=0), axis=1).sum())
     work = out / 'refine.db'
     shutil.copy(database, work)
-    c2w, observations, camera, rounds, points, colors = refine(
+    c2w, observations, camera, rounds, points, colors, focal_guard = refine(
         tracked, names, work, images, out, PRIOR_FRACTION * path, focal, options['threads']
     )
     work.unlink()
@@ -486,6 +544,7 @@ def reconstruct(data, manifest, out, settings, depth_settings):
         track=info,
         vggt_focal_px=focal,
         focal_over_vggt=float(K[0, 0] / focal),
+        focal_guard=focal_guard,
         ba_rotation_change_deg_p50_p90_max=[*np.percentile(turned, [50, 90]).tolist(), float(turned.max())],
         ba_position_change_over_sigma_p50_p90=(np.percentile(np.linalg.norm(c2w[:, :3, 3] - tracked[:, :3, 3], axis=1), [50, 90]) / (PRIOR_FRACTION * path)).tolist(),
         path_length=path,

@@ -1,9 +1,12 @@
-"""Phone video -> uniformly spaced, sharpness-picked JPEG frames.
+"""Phone video -> sharpness-picked JPEG frames, spaced evenly in time.
 
 Pass 1 decodes every frame at low resolution as luma only (no tone mapping) and
 records the Laplacian variance per frame.  Frames are then binned into
 `target_frames` equal spans of the source timeline and the sharpest frame of
 each span is kept, which gives uniform temporal coverage without motion blur.
+With `motion_step` pass 1 also follows a grid of points from frame to frame, and
+the number of spans grows with the image motion of the whole video until two
+kept frames are on average `motion_step` apart; the spans stay equal in time.
 Pass 2 decodes the video once more with an HDR->SDR tone map (only when the
 source really is HLG/PQ) and writes just the selected frames.
 
@@ -129,8 +132,36 @@ def display_chain(meta, hdr, long_edge, scale_prefix=True):
     return f'{scale},{tonemap},setsar=1'
 
 
-def sharpness_scan(meta, video, width):
-    """Decode every frame as low-res luma and return the Laplacian variance per frame."""
+def flow_grid(width, height, columns=24, rows=14):
+    """Regular grid of points to follow between frames, 5% away from the border."""
+    x, y = np.meshgrid(np.linspace(0.05 * width, 0.95 * width, columns), np.linspace(0.05 * height, 0.95 * height, rows))
+    return np.stack([x, y], -1).reshape(-1, 1, 2).astype(np.float32)
+
+
+def image_motion(previous, frame, grid):
+    """Median displacement of the grid points from `previous` to `frame`, as a fraction of the frame width.
+
+    Pyramidal Lucas-Kanade on low-resolution luma: translation, rotation and forward motion all show up as
+    image motion, which is what decides how much two frames overlap. The width is that of the displayed frame,
+    the short side of a portrait video. NaN when under a fifth of the points could be followed (a black or
+    textureless frame).
+
+    What it does not see (measured on synthetic frames, 2026-11-29): a shift between two frames of more than 5-10%
+    of the width (5% on fine texture only, 10% with coarse structure) comes back as about that limit, and a cut
+    as some 4-9%, not as NaN, so very fast passages count less than they are; and being a median, it is zero
+    when more than half of the frame is filled by something that moves with the camera. Both make the count
+    smaller, never below the count without a step.
+    """
+    moved, status, _ = cv2.calcOpticalFlowPyrLK(previous, frame, grid, None, winSize=(21, 21), maxLevel=3)
+    ok = status.ravel() == 1
+    if ok.sum() < 0.2 * len(grid):
+        return float('nan')
+    return float(np.median(np.linalg.norm((moved - grid)[ok, 0], axis=1)) / frame.shape[1])
+
+
+def sharpness_scan(meta, video, width, motion=False):
+    """Decode every frame as low-res luma; return the Laplacian variance per frame, the scan height and, with
+    `motion`, the image motion from the previous frame (0 for the first frame)."""
     height = max(2, int(round(width * meta['height'] / meta['width'] / 2)) * 2)
     chain = f'scale={width}:{height}:flags=area,format=gray'
     cmd = [
@@ -155,7 +186,8 @@ def sharpness_scan(meta, video, width):
         '-',
     ]
     size = width * height
-    values = []
+    values, moved = [], []
+    grid, previous = flow_grid(width, height), None
     started = time.perf_counter()
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=size * 8) as proc:
         read = proc.stdout.read
@@ -165,6 +197,9 @@ def sharpness_scan(meta, video, width):
                 break
             frame = np.frombuffer(buffer, dtype=np.uint8).reshape(height, width)
             values.append(float(cv2.Laplacian(frame, cv2.CV_64F).var()))
+            if motion:
+                moved.append(0.0 if previous is None else image_motion(previous, frame, grid))
+                previous = frame.copy()
             if len(values) % 500 == 0:
                 print(
                     json.dumps(dict(event='scan', frames=len(values), seconds=round(time.perf_counter() - started, 1))),
@@ -173,7 +208,7 @@ def sharpness_scan(meta, video, width):
         stderr = proc.stderr.read().decode('utf-8', 'replace')
         if proc.wait() != 0:
             raise RuntimeError(f'Sharpness scan failed: {stderr[-2000:]}')
-    return np.asarray(values, dtype=np.float64), height
+    return np.asarray(values, dtype=np.float64), height, (np.asarray(moved, dtype=np.float64) if motion else None)
 
 
 def select(sharpness, target, minimum):
@@ -193,6 +228,39 @@ def select(sharpness, target, minimum):
     if len(picked) < minimum:
         raise RuntimeError(f'Only {len(picked)} bins for a requested minimum of {minimum} frames')
     return picked
+
+
+def filled_motion(motion):
+    """`motion` with the frames that could not be followed (NaN) set to the median of the moving frames."""
+    valid = motion[np.isfinite(motion)]
+    typical = float(np.median(valid[valid > 0])) if (valid > 0).any() else 0.0
+    return np.where(np.isfinite(motion), motion, typical)
+
+
+def frames_for_motion(motion, step, minimum, cap):
+    """How many frames a video needs for kept frames `step` apart on average; returns (count, report).
+
+    `motion[i]` is the image motion from frame i-1 to i as a fraction of the frame width (NaN where it could
+    not be followed: such a frame counts as one of median motion). The count is the motion of the whole video
+    divided by `step`, at most `cap`, and never fewer than `minimum` (the count without a step).
+
+    Only the number comes from the motion. Where the frames go stays with `select` (equal time bins, the
+    sharpest frame of each): bins of equal motion were measured as well (2026-11-27/29) and gave 0.3-0.6 dB
+    lower held-out PSNR at the same number of frames on two videos (-0.55, -0.31) and 0.2-0.5 dB lower with
+    more frames (-0.49, -0.17), because they move frames from slow passages to fast ones, where the frames are
+    motion-blurred.
+    """
+    total = float(filled_motion(motion).sum())
+    wanted = int(np.ceil(total / step - 1e-9))
+    count = int(max(minimum, min(wanted, cap)))
+    return count, dict(
+        motion_step=step,
+        total_motion_frame_widths=total,
+        frames_for_this_step=wanted,
+        frames=count,
+        capped=bool(count < wanted),  # the step asked for more than max_frames allows
+        untracked_frames=int((~np.isfinite(motion)).sum()),
+    )
 
 
 def extract(video, out, dense, keep, meta, hdr, long_edge, quality):
@@ -268,18 +336,28 @@ def extract_frames(
     hdr='auto',
     train_subset='all',
     sfm_multiple=3,
+    motion_step=None,
+    max_frames=6000,
 ):
     """Select and write the frames; `extract` settings of the config map onto these keywords.
 
     target_frames: bin count before multiplication by max(1, sfm_multiple);
     long_edge: output long side, px; quality: JPEG -q:v. train_subset='all' keeps
     every selected frame; 'subset' keeps every max(1, sfm_multiple)-th selected frame.
-    `prepare_video` passes the kept frames to both SfM and the later stages.
+    motion_step: None keeps target_frames x multiple frames whatever the video. A fraction of the frame width
+    keeps as many more as the image motion of the whole video asks for at that step between kept frames, up to
+    max_frames (`frames_for_motion`); the frames are still the sharpest of equal time bins.
+    `prepare_video` passes the kept frames to both pose estimation and the later stages.
     """
     if hdr not in ('auto', 'on', 'off'):
         raise ValueError(f'extract.hdr must be auto, on or off, not {hdr!r}')
     if train_subset not in ('all', 'subset'):
         raise ValueError(f'extract.train_subset must be all or subset, not {train_subset!r}')
+    number = isinstance(motion_step, (int, float)) and not isinstance(motion_step, bool)
+    if motion_step is not None and not (number and 0 < motion_step < 1):
+        raise ValueError(f'extract.motion_step is a fraction of the frame width in (0, 1), not {motion_step!r}')
+    if not isinstance(max_frames, int) or isinstance(max_frames, bool) or max_frames < 1:
+        raise ValueError(f'extract.max_frames must be a positive integer, not {max_frames!r}')
     video, out = Path(video), Path(out)
     cv2.setNumThreads(1)
     if not video.is_file():
@@ -289,14 +367,20 @@ def extract_frames(
     print(json.dumps(dict(event='probe', **meta, hdr=hdr_on)), flush=True)
 
     started = time.perf_counter()
-    sharpness, scan_height = sharpness_scan(meta, video, scan_width)
+    sharpness, scan_height, motion = sharpness_scan(meta, video, scan_width, motion=motion_step is not None)
     multiple = max(1, sfm_multiple)
-    dense = (
-        select(sharpness, target_frames * multiple, min_frames * multiple)
-        if multiple > 1
-        else select(sharpness, target_frames, min_frames)
-    )
+    count, by_motion = target_frames * multiple, None
+    if motion_step is not None:
+        count, by_motion = frames_for_motion(motion, motion_step, count, max_frames)
+    dense = select(sharpness, count, min_frames * multiple)
     frames = dense if train_subset == 'all' else (dense[::multiple] if multiple > 1 else dense)
+    if by_motion is not None:
+        travelled = np.cumsum(filled_motion(motion))
+        between = np.diff(travelled[np.asarray(frames)]) if len(frames) > 1 else np.zeros(1)
+        by_motion.update(
+            frames=len(dense),  # fewer than asked for when the video has fewer frames than that
+            motion_between_kept_frames_p50_p90_max=[float(x) for x in (*np.percentile(between, [50, 90]), between.max())],
+        )
     picked = np.array([sharpness[i] for i in frames])
     median = float(np.median(picked))
     blurry = [int(frames[i]) for i in np.flatnonzero(picked < 0.3 * median)]
@@ -323,8 +407,11 @@ def extract_frames(
             selected_frames=len(frames),
             sfm_frames=len(dense),
             sfm_multiple=multiple,
-            selection='equal timeline bins; sharpest frame per bin (Laplacian variance on low-res luma); '
-            'SfM uses a 1/sfm_multiple denser chain, training keeps every sfm_multiple-th bin',
+            selection='equal timeline bins'
+            + ('' if by_motion is None else ', their number from the image motion of the whole video')
+            + '; sharpest frame per bin (Laplacian variance on low-res luma); '
+            'with train_subset: subset, later stages keep every sfm_multiple-th bin',
+            motion=by_motion,
             sharpness_all_median=float(np.median(sharpness)),
             sharpness_all_p10=float(np.percentile(sharpness, 10)),
             sharpness_selected_median=median,

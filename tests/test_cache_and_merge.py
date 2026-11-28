@@ -21,6 +21,25 @@ def test_cache_invalidates_bytes_and_config(tmp_path):
     assert fingerprint(dict(cfg, train={'seed': 43})) != b
 
 
+def test_cache_invalidates_when_the_depth_model_code_changes(tmp_path):
+    """The inference code lives outside the hashed packages; a run that infers depth has to notice its changes."""
+    manifest = tmp_path / 'manifest.json'
+    manifest.write_text(json.dumps({'frames': []}))
+    weights = tmp_path / 'weights.pt'
+    weights.write_bytes(b'weights')
+    source = tmp_path / 'omega'
+    source.mkdir()
+    (source / 'reconstruct_omega.py').write_text('def f():\n    return 1\n')
+    cfg = {'manifest': str(manifest), 'output': str(tmp_path / 'out'), 'depth': {'weights': str(weights), 'omega_source': str(source)}}
+    a = fingerprint(cfg)
+    (source / 'reconstruct_omega.py').write_text('def f():\n    return 1  # a comment changes nothing\n')
+    assert fingerprint(cfg) == a
+    (source / 'reconstruct_omega.py').write_text('def f():\n    return 2\n')
+    assert fingerprint(cfg) != a
+    with pytest.raises(FileNotFoundError, match='No depth model code'):
+        fingerprint(dict(cfg, depth=dict(cfg['depth'], omega_source=str(tmp_path / 'missing'))))
+
+
 def test_cache_invalidates_shared_core_source(tmp_path, monkeypatch):
     import recon_core
 
