@@ -301,8 +301,11 @@ def test_pose_stage_rewrites_the_split_when_sfm_drops_frames(tmp_path, monkeypat
                        c2w=np.tile(np.eye(4), (7, 1, 1)), points=np.ones((4, 3)), colors=np.zeros((4, 3)))
         return cameras, dict(units='arbitrary', registered=7, input_frames=8, dropped_frames=[30])
 
+    import recon.poses.metric as metric
+
     monkeypatch.setattr(sfm, 'reconstruct', reconstruct)
-    pipeline.pose(dict(pose=dict(provider='colmap')), out, root)
+    monkeypatch.setattr(metric, 'speed_scale', lambda c2w, stamps, speed: (1.0, dict(assumed=True)))
+    pipeline.pose(dict(pose=dict(provider='colmap', metric=dict(speed_mps=1.0))), out, root)
     data = pipeline.load_cameras(root)
     assert data['frame_ids'].tolist() == [10, 20, 40, 50, 60, 70, 80] and len(data['manifest']['frames']) == 7
     assert data['frame_ids'][data['train_indices']].tolist() == [10, 20, 40, 50, 60, 70]
@@ -377,6 +380,21 @@ def test_window_prior_uses_owner_and_phone_confidence(tmp_path):
     b = OmegaPrior(tmp_path, [7], 8, 4)(0)
     for x, y in zip(a, b):
         np.testing.assert_array_equal(x, y)
+
+
+def test_pose_stage_refuses_unitless_poses_without_an_assumed_scale(tmp_path, monkeypatch):
+    # A manifest without c2w and without pose.provider passes the configuration check; the pose stage knows better.
+    import recon.pipeline as pipeline
+    import recon.sfm as sfm
+
+    (tmp_path / 'prepare').mkdir()
+    (tmp_path / 'pose').mkdir()
+    ids = np.arange(4)
+    np.savez(tmp_path / 'prepare/inputs.npz', frame_ids=ids, timestamp_ns=ids, blur=np.zeros(4, bool), K=np.tile(np.eye(3), (4, 1, 1)))
+    dump(tmp_path / 'prepare/manifest.json', dict(resolution=[4, 3], frames=[]))
+    monkeypatch.setattr(sfm, 'reconstruct', lambda *a: pytest.fail('ran SfM without a scale assumption'))
+    with pytest.raises(ValueError, match='arbitrary unit and the fusion works in metres'):
+        pipeline.pose(dict(), tmp_path / 'pose', tmp_path)
 
 
 @pytest.mark.parametrize('pose', [dict(mode='cached'), dict(provider='bad'), dict(provider='glomap'), dict(provider='colmap', units='meters')])

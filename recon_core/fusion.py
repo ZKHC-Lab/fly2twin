@@ -241,17 +241,21 @@ def footprint_levels(sizes):
 def footprint_down_sample(points, colors, levels, base, factor=1.0):
     """One point per cubic cell of edge ``factor * base * 2**level`` (``footprint_levels``): mean position and colour.
 
-    Levels are filled from fine to coarse on nested grids, and a coarse cell stays empty where a finer level already
-    put a point, so a surface seen from near and from far keeps the near detail only. Cell indices are taken per
-    level from the points of that level and the finer points kept so far; a level whose points span 2**21 cells or
-    more is merged into the next coarser one, so a far outlier coarsens only its own level.
+    Levels are filled from fine to coarse, and a coarse cell stays empty where a finer level already put a point, so a
+    surface seen from near and from far keeps the near detail only. The grids nest: the finest level filled starts at
+    the minimum of its points; the coarser levels' cell edges lie on that origin moved down by whole finest cells to
+    below every point, plus multiples of their own edge. So a cell is two by two by two cells of the level below, "a
+    finer point lies in this cell" means the finer cell is inside it, and no coarse edge runs along the lower side of
+    the finest level (a flat wall on the edge would let the coarse points just below it through). Cell indices are counted per level from the points of that level and the finer points kept so far; a
+    level whose points span 2**21 cells or more is merged into the next coarser one, so a far outlier coarsens only its
+    own level.
     ``colors`` may be uint8. Returns (xyz float64, rgb float64 in the unit of ``colors``).
     """
     points = np.asarray(points)
     if not len(points):
         return np.empty((0, 3)), np.empty((0, 3))
     levels = np.array(levels, np.int64)
-    kept_xyz, kept_rgb = [], []
+    kept_xyz, kept_rgb, anchor = [], [], None
     level, last = int(levels.min()), int(levels.max())
     while level <= last:
         chosen = np.flatnonzero(levels == level)
@@ -261,13 +265,17 @@ def footprint_down_sample(points, colors, levels, base, factor=1.0):
         cell = factor * base * 2.0**level
         xyz = points[chosen].astype(np.float64)
         finer = np.concatenate(kept_xyz) if kept_xyz else np.empty((0, 3))
-        origin = np.minimum(xyz.min(axis=0), finer.min(axis=0)) if len(finer) else xyz.min(axis=0)
+        low = np.minimum(xyz.min(axis=0), finer.min(axis=0)) if len(finer) else xyz.min(axis=0)
+        origin = low if anchor is None else anchor + np.floor((low - anchor) / cell) * cell
+        origin = np.where(origin > low, origin - cell, origin)  # rounding must not leave a point below the origin
         top = np.maximum(xyz.max(axis=0), finer.max(axis=0)) if len(finer) else xyz.max(axis=0)
         if float((top - origin).max()) / cell >= (1 << _PACK_BITS) - 1:
             levels[chosen] += 1
             last = max(last, level + 1)
             level += 1
             continue
+        if anchor is None:
+            anchor = origin + np.floor((points.min(axis=0) - origin) / cell) * cell
         keys = _cells(xyz, origin, cell)
         if len(finer):
             free = ~np.isin(keys, _cells(finer, origin, cell))

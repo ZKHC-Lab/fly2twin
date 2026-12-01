@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from recon_core.fusion import (_PACK_BITS, confidence_mask, footprint_cloud, footprint_levels, frame_points,
+from recon_core.fusion import (_PACK_BITS, confidence_mask, footprint_cloud, footprint_down_sample, footprint_levels, frame_points,
                                gaussian_init_cloud, partners, voxel_down_sample)
 
 
@@ -81,6 +81,28 @@ class FootprintCloudTest(unittest.TestCase):
             scaled, _, _ = self.cloud(wall * unit, sizes * unit)
             self.assertEqual(len(scaled), len(reference))
             np.testing.assert_allclose(np.sort(scaled[:, 0]) / unit, np.sort(reference[:, 0]), atol=1e-9)
+
+    def test_levels_share_one_grid(self):
+        # Independent review 2026-11-28: two fine points share the fine cell [1, 2); the coarse cell [1, 3) contains it,
+        # so the coarse point at 1.9 must not be added (it was, when each level took its own origin), while the one at
+        # -0.15 has a coarse cell of its own, [-1, 1).
+        points = np.c_[[1.0, 1.9, -0.15, 1.9], np.zeros((4, 2))]
+        xyz, _ = footprint_down_sample(points, np.zeros_like(points), [0, 0, 1, 1], 1.0)
+        np.testing.assert_allclose(sorted(xyz[:, 0]), [-0.15, 1.45])
+        # A flat wall at x = 0 seen from near (1 cm cells) and from far (2 cm cells, x within 4 mm): every coarse cell
+        # holds fine points, so no coarse point is added (core review 2026-12-01: half of them were).
+        rng = np.random.default_rng(3)
+        fine = np.c_[np.zeros(60000), rng.random((60000, 2))]
+        coarse = np.c_[rng.uniform(-0.004, 0.004, 20000), rng.random((20000, 2))]
+        both = np.r_[fine, coarse]
+        alone, _ = footprint_down_sample(fine, np.zeros_like(fine), np.zeros(len(fine), int), 0.01)
+        merged, _ = footprint_down_sample(both, np.zeros_like(both), np.r_[np.zeros(60000, int), np.ones(20000, int)], 0.01)
+        self.assertEqual(len(merged), len(alone))
+        # Coordinates on the cell lattice: three coarse points 30 cm apart stay three (a rounded origin used to give
+        # them cell -1 and merge them).
+        points = np.array([[0.05] * 3, [0.01] * 3, [0.31, 0.01, 0.01], [0.61, 0.01, 0.01]])
+        xyz, _ = footprint_down_sample(points, np.zeros_like(points), [0, 1, 1, 1], 0.01)
+        self.assertEqual(len(xyz), 4)
 
     def test_one_far_outlier_costs_one_point(self):
         wall = self.wall(300000, 4, 6)

@@ -20,6 +20,11 @@ def initialize(points, colors, scene_scale):
         sh0=sh[:, :1].contiguous(),
         shN=sh[:, 1:].contiguous(),
     )
+    return parameters(values, scene_scale)
+
+
+def parameters(values, scene_scale):
+    """Splat parameters on the GPU from CPU tensors, and their Adam optimizers."""
     splats = torch.nn.ParameterDict({k: torch.nn.Parameter(v.cuda()) for k, v in values.items()})
     lrs = dict(means=1.6e-4 * scene_scale, scales=5e-3, quats=1e-3, opacities=5e-2, sh0=2.5e-3, shN=2.5e-3 / 20)
     optimizers = {

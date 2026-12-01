@@ -140,6 +140,26 @@ class StorageRetentionTest(unittest.TestCase):
         for session_id in sessions:
             self.assertTrue(all(path.exists() for path in self._session_paths(session_id)))
 
+    def test_landing_ba_keeps_the_export_verifiable(self):
+        # Independent review 2026-11-28: the landing BA rewrote manifest.json, so the export marker no longer
+        # matched and the flight's source data was kept forever. It now writes onboard_ba/record.json instead.
+        from drone3d_onboard.ba import publish_record
+
+        session_id = self._session("a", 100.0)
+        delivery = self.deliveries / session_id
+        manifest = (delivery / "manifest.json").read_bytes()
+        (delivery / "onboard_ba").mkdir()
+        (delivery / "onboard_ba" / "cameras.npz").write_bytes(b"refined poses")
+        record = publish_record(delivery, delivery / "onboard_ba", {"observed_at_least_97pct": True})
+        self.assertEqual((delivery / "manifest.json").read_bytes(), manifest)
+        self.assertEqual(record["manifest_sha256"], hashlib.sha256(manifest).hexdigest())
+        self.assertEqual(record["hashes"], {"onboard_ba/cameras.npz": hashlib.sha256(b"refined poses").hexdigest()})
+        self.assertEqual(json.loads((delivery / "onboard_ba" / "record.json").read_text()), record)
+        self.assertEqual(export_verification(self.formal, session_id), "")
+        self._session("b", 200.0)
+        report = self._prune(max_sessions=1, now=300.0)
+        self.assertFalse((self.formal / "sessions" / session_id).exists(), report)
+
     def test_unexported_old_session_is_kept_and_reported(self):
         unexported = self._session("a", 100.0, exported=False)
         self._session("c", 300.0)

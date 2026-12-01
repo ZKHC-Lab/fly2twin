@@ -125,6 +125,41 @@ class RevisitTest(unittest.TestCase):
         corrections, _ = solve(poses, depth, window)
         self.assertLess(np.abs(corrections).max(), 2e-3)
 
+    def test_two_levels_of_a_step_seen_by_different_windows_stay_apart(self):
+        # A step at x = 0 facing the cameras: 2.00 m on the left, 2.08 m on the right. Depths are exact; the
+        # first window keeps only the left level, the second only the right (independent review 2026-11-28:
+        # before the visibility check the two levels came out 2.038 and 2.041 m).
+        n, rows, cols, f = 8, 256, 128, 220.0
+        poses = np.tile(np.eye(4), (n, 1, 1))
+        poses[:, 0, 3] = np.tile([-0.006, -0.002, 0.002, 0.006], 2)
+        Ks = np.tile(np.array([[f, 0, 63.5], [0, f, 63.5], [0, 0, 1.0]]), (n, 1, 1))
+        u = np.arange(cols)[None, :]
+        left = (u - 63.5) / f * 2.0 + poses[:, 0, 3, None] < 0
+        depth = np.broadcast_to(np.where(left, 2.0, 2.08)[:, None, :], (n, rows, cols)).astype(np.float32)
+        good = np.stack([np.broadcast_to(u < 62 if i < 4 else u > 65, (rows, cols)) for i in range(n)])
+        window = np.repeat([0, 1], 4)
+        corrections, info = frame_log_scale_corrections(poses, Ks, depth, good, window)
+        self.assertGreater(info['member_points'], 1000)
+        self.assertLess(np.abs(corrections).max(), 1e-3)
+        # Depth maps blur the edge over a few pixels (core review 2026-12-01: a check against the plane of the nearest
+        # point let 62-79 % of the cross-level matches through then), here 2 px, with the second window 0.2 m aside.
+        from scipy.ndimage import gaussian_filter1d
+
+        shifted = poses.copy()
+        shifted[window == 1, 0, 3] += 0.2
+        x = (u - 63.5) / f * 2.0 + shifted[:, 0, 3, None]
+        blurred = gaussian_filter1d(np.where(x < 0, 2.0, 2.08), 2.0, axis=1, mode='nearest')
+        blurred = np.broadcast_to(blurred[:, None, :], (n, rows, cols)).astype(np.float32)
+        touching = np.stack([np.broadcast_to(x[i] < -0.002 if i < 4 else x[i] > 0.002, (rows, cols)) for i in range(n)])
+        corrections, _ = frame_log_scale_corrections(shifted, Ks, blurred, touching, window)
+        self.assertLess(np.abs(corrections).max(), 2e-3)
+        # The same two windows on one level (both see 2.00 m, the second 3 % too deep) are still pulled together.
+        flat = np.full((n, rows, cols), 2.0, np.float32)
+        flat[window == 1] *= np.float32(np.exp(0.03))
+        corrections, _ = frame_log_scale_corrections(poses, Ks, flat, np.ones_like(good), window)
+        gap = 2.0 * np.exp(0.03 + corrections[window == 1].mean()) - 2.0 * np.exp(corrections[window == 0].mean())
+        self.assertLess(abs(gap), 0.01)
+
     def test_consecutive_windows_on_one_pass(self):
         # One straight pass cut into two windows: the neighbours see the same wall from almost the same place.
         first = [(1.2, 0.5 + 0.08 * k, 0.0) for k in range(10)]

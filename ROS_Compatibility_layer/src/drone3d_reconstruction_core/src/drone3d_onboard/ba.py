@@ -81,15 +81,32 @@ def run(package, xfeat_source, xfeat_weights):
     report['checks'] = dict(observed_at_least_97pct=report['observed_fraction'] >= .97,
         sampson_p50_at_most_07px=report['sampson_p50_p90_px'][0] is not None and report['sampson_p50_p90_px'][0] <= .7)
     dump(out/'timing_quality.json', report)
-    manifest['onboard_ba'] = dict(poses='onboard_ba/cameras.npz', sparse_model='onboard_ba/model_prior',
-        quality_report='onboard_ba/timing_quality.json', completed=True, quality_checks=report['checks'])
-    for path in sorted(out.rglob('*')):
-        if path.is_file():
-            manifest['hashes'][str(path.relative_to(package))] = digest(path)
-    temporary = package/'manifest.ba.tmp'
-    dump(temporary, manifest)
-    os.replace(temporary, package/'manifest.json')
+    publish_record(package, out, report['checks'])
     return report
+
+
+def publish_record(package, out, checks):
+    """Write onboard_ba/record.json last, in one step: the BA is complete when it exists.
+
+    The package's manifest.json stays as the export wrote it. Automatic retention deletes the
+    flight's source data only while manifest.json still has the SHA-256 recorded at export
+    (storage_retention.export_verification); rewriting it here kept that data forever.
+    """
+    from .common import digest
+    package, out = Path(package), Path(out)
+    # images/ holds links to the package keyframes (already in manifest.json), not BA output.
+    record = dict(poses='onboard_ba/cameras.npz', sparse_model='onboard_ba/model_prior',
+        quality_report='onboard_ba/timing_quality.json', completed=True, quality_checks=checks,
+        manifest_sha256=digest(package/'manifest.json'),
+        hashes={str(p.relative_to(package)): digest(p) for p in sorted(out.rglob('*'))
+                if p.is_file() and not p.is_symlink() and p.name not in ('record.json', 'record.json.tmp')})
+    temporary = out/'record.json.tmp'
+    with open(temporary, 'w', encoding='utf-8') as stream:
+        stream.write(json.dumps(record, indent=2, ensure_ascii=False, allow_nan=False) + '\n')
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, out/'record.json')
+    return record
 
 
 def main():

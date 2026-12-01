@@ -34,6 +34,20 @@ def test_dedup_preserves_rotation():
     assert tt.tolist() == [0, 2]
 
 
+def test_dedup_turns_republished_odometry_into_a_smooth_trajectory():
+    # A new estimate every 100 ms on a straight line at 1 m/s, each one republished ten times at 100 Hz.
+    stamps = np.arange(30) * 100_000_000
+    t = (stamps[:, None] + np.arange(10) * 10_000_000).reshape(-1)
+    p = np.zeros((len(t), 3))
+    p[:, 0] = np.repeat(stamps / 1e9, 10)
+    q = np.tile([0.0, 0.0, 0.0, 1.0], (len(t), 1))
+    query = np.arange(50_000_000, 2_850_000_000, 7_000_000)
+    smooth, _ = interpolate(query, *deduplicate(t, p, q))
+    np.testing.assert_allclose(smooth[:, 0, 3], query / 1e9, atol=1e-9)
+    staircase, _ = interpolate(query, t, p, q)
+    assert np.abs(staircase[:, 0, 3] - query / 1e9).max() > 0.08
+
+
 def test_resize_pixel_centers():
     K = np.array([[100, 0, 10], [0, 100, 20], [0, 0, 1.0]])
     np.testing.assert_allclose(resize_K(K, 50, 50, 100, 100), [[50, 0, 4.75], [0, 50, 9.75], [0, 0, 1]])
@@ -195,10 +209,28 @@ def test_log_depth_loss_sees_a_rescaled_frame_and_pearson_does_not():
     assert float(loss) == pytest.approx(float(torch.log(torch.tensor(8.0))), rel=1e-5)
     loss.backward()
     assert bool((shrunk.grad[mask] < 0).all()) and float(shrunk.grad[~mask].abs().sum()) == 0  # pushes the depth back out
-    base = dict(manifest='m.json', output='out')
+    base = dict(manifest='m.json', output='out', pose=dict(metric=dict(camera_height_m=1.4)))
     validate(dict(base, train=dict(depth_loss='pearson')))
     with pytest.raises(ValueError, match='train.depth_loss must be log or pearson'):
         validate(dict(base, train=dict(depth_loss='l2')))
+
+
+def test_poses_without_a_unit_need_an_assumed_scale():
+    from recon.config import validate
+
+    base = dict(manifest='m.json', output='out')
+    for pose in (dict(provider='colmap'), dict(provider='vggt'), dict(provider='external', units='arbitrary')):
+        with pytest.raises(ValueError, match='arbitrary unit and the fusion works in metres'):
+            validate(dict(base, pose=pose))
+    validate(dict(base, pose=dict(metric=dict(camera_height_m=1.4))))
+    validate(dict(base, pose=dict(provider='vggt', metric=dict(speed_mps=1.0))))
+    validate(dict(base, pose=dict(provider='external')))
+    validate(dict(base, body_poses='poses.npz'))
+    validate(base)  # a manifest may carry its own c2w: the pose stage decides (test_phone_stages)
+    validate(dict(base, pose=dict(units='meters')))
+    validate(dict(output='out', delivery='package'))
+    with pytest.raises(ValueError, match='arbitrary unit'):
+        validate(dict(output='out', video='v.mp4'))
 
 
 

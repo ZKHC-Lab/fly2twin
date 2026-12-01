@@ -1,6 +1,7 @@
 import json
 
 import numpy as np
+import pytest
 
 from recon.io.delivery import load
 
@@ -40,6 +41,32 @@ def test_landing_ba_poses_are_preferred(tmp_path):
     assert manifest['frames'][1]['c2w'][0][3] == 1.02
     assert manifest['K'][0][0] == 900.0 and manifest['resolution'] == [1280, 720]
     assert manifest['frames'][0]['path'].endswith('keyframes/000000.jpg')
+
+
+def test_landing_ba_record_beside_an_unchanged_manifest(tmp_path):
+    from recon.io.common import digest
+    from recon.io.delivery import files
+
+    root = package(tmp_path, ba=True)
+    meta = json.loads((root / 'manifest.json').read_text())
+    del meta['onboard_ba']  # drone3d_onboard.ba since 2026-12-01: manifest.json stays as exported
+    (root / 'manifest.json').write_text(json.dumps(meta))
+    record = dict(poses='onboard_ba/cameras.npz', completed=True, manifest_sha256=digest(root / 'manifest.json'),
+                  hashes={'onboard_ba/cameras.npz': digest(root / 'onboard_ba/cameras.npz')})
+    (root / 'onboard_ba/record.json').write_text(json.dumps(record))
+    manifest, source = load(root)
+    assert source == 'landing global BA' and manifest['frames'][1]['c2w'][0][3] == 1.02
+    assert root / 'onboard_ba/cameras.npz' in files(root)  # a BA after a run changes the input fingerprint
+    record['quality_checks'] = {'observed_at_least_97pct': True, 'sampson_p50_at_most_07px': False}
+    (root / 'onboard_ba/record.json').write_text(json.dumps(record))
+    assert load(root)[1] == 'landing global BA (quality checks failed: sampson_p50_at_most_07px)'
+    np.savez(root / 'onboard_ba/cameras.npz', frame_ids=np.arange(2), c2w=np.tile(np.eye(4), (2, 1, 1)))
+    with pytest.raises(ValueError, match='does not match onboard_ba/record.json'):
+        load(root)
+    record['manifest_sha256'] = '0' * 64
+    (root / 'onboard_ba/record.json').write_text(json.dumps(record))
+    with pytest.raises(ValueError, match='another manifest.json'):
+        load(root)
 
 
 def test_lio_poses_without_ba(tmp_path):

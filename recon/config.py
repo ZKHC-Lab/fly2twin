@@ -86,9 +86,18 @@ KEYS = _keys(
         'image_cache_frames',
         'loader_workers',
         'init_cloud',
+        'checkpoint_every',
     ),
     eval=_keys('alignment_steps', 'aligned_width', 'omega_dir'),
     export=_keys('reference_drone', 'name', 'subtitle'),
+)
+
+
+# The fusion and its checks are written in metres (0.3-4 m depth range, 1.5 m neighbour radius, 2 cm voxels, revisit
+# gates): in an arbitrary unit the delivered cloud depends on that unit.
+UNITLESS = (
+    'pose.provider {provider} gives poses in an arbitrary unit and the fusion works in metres: '
+    'set pose.metric.camera_height_m or pose.metric.speed_mps (an assumed scale)'
 )
 
 
@@ -134,6 +143,9 @@ def validate(cfg):
         errors.append('pose.rotation_sigma_deg must be positive (omit it to leave rotations free)')
     if cfg.get('train', {}).get('depth_loss', 'log') not in ('log', 'pearson'):
         errors.append('train.depth_loss must be log or pearson')
+    every = cfg.get('train', {}).get('checkpoint_every', 10000)
+    if isinstance(every, bool) or not isinstance(every, int) or every < 0:
+        errors.append('train.checkpoint_every must be a whole number of steps (0: no checkpoints)')
     if cfg.get('train', {}).get('init_cloud', 'footprint') not in ('footprint', 'delivered'):
         errors.append('train.init_cloud must be footprint or delivered')
     speed = pose.get('metric', {}).get('speed_mps')
@@ -144,5 +156,10 @@ def validate(cfg):
     height = pose.get('metric', {}).get('camera_height_m')
     if height is not None and (not isinstance(height, (float, int)) or height <= 0):
         errors.append('pose.metric.camera_height_m must be positive')
+    # Without a provider the pose stage takes poses from the input when it has them (manifest c2w, a delivery);
+    # only a video certainly has none. pipeline.pose repeats the check once it knows.
+    unitless = pose.get('provider') in ('colmap', 'vggt') or (provider == 'external' and pose.get('units') == 'arbitrary')
+    if (unitless or (not pose.get('provider') and cfg.get('video'))) and height is None and speed is None:
+        errors.append(UNITLESS.format(provider=provider))
     if errors:
         raise ValueError('Invalid reconstruction configuration: ' + '; '.join(errors))

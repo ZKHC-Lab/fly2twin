@@ -1750,6 +1750,80 @@ class ContinuousSessionTest(unittest.TestCase):
         service._drain_then_stop(service._session_id)
         self.assertEqual(stops, [3])
 
+    def test_stop_below_the_disk_redline_says_what_it_waits_for(self):
+        # Independent review 2026-11-28: below the red line no window starts and STOP waits for the queue.
+        backend = FakeBackend(block_first=True)
+        free_gb = [100.0]
+        service = self.make_session(backend=backend, disk_free=lambda: free_gb[0])
+        service.select_source("front")
+        service.start_session("")
+        self.wait_until(lambda: len(backend.submitted) == 1 and service.get_status().pending_windows >= 1)
+        free_gb[0] = 0.0
+        self.assertEqual(service.stop_all()[0], 0)
+        backend.jobs[backend.submitted[0]]["state"] = JOB_SUCCEEDED
+        backend.release_first.set()
+        status = self.wait_until(
+            lambda: service.get_status() if "STOP is waiting" in service.get_status().last_error else None,
+            timeout=10.0,
+        )
+        self.assertEqual(status.state, SESSION_DRAINING)
+        self.assertIn("send STOP again to discard them", status.last_error)
+        free_gb[0] = self.config.min_free_disk_gb + 0.1  # above the red line, not yet above the resume margin
+        time.sleep(1.5)
+        self.assertEqual(service.get_status().state, SESSION_DRAINING)
+        free_gb[0] = 100.0
+        final = self.wait_until(
+            lambda: service.get_status() if service.get_status().state == SESSION_STOPPED else None,
+            timeout=10.0,
+        )
+        self.assertEqual(final.failed_windows, 0)
+        self.assertEqual(final.last_error, "")
+        events = [json.loads(line)["event"] for line in
+                  (Path(self.config.journal_root) / (final.session_id + ".jsonl")).read_text().splitlines()]
+        self.assertEqual(events.count("session_drain_waiting_for_disk"), 1)
+
+    def test_second_stop_below_the_redline_leaves_no_stale_message(self):
+        backend = FakeBackend(block_first=True)
+        free_gb = [100.0]
+        service = self.make_session(backend=backend, disk_free=lambda: free_gb[0])
+        service.select_source("front")
+        service.start_session("")
+        self.wait_until(lambda: len(backend.submitted) == 1 and service.get_status().pending_windows >= 1)
+        free_gb[0] = float("nan")  # an unreadable disk counts as below the red line
+        self.assertEqual(service.stop_all()[0], 0)
+        backend.jobs[backend.submitted[0]]["state"] = JOB_SUCCEEDED
+        backend.release_first.set()
+        status = self.wait_until(
+            lambda: service.get_status() if "STOP is waiting" in service.get_status().last_error else None,
+            timeout=10.0,
+        )
+        self.assertIn("cannot be read", status.last_error)
+        self.assertEqual(service.stop_all()[0], 0)
+        final = service.get_status()
+        self.assertEqual(final.state, SESSION_STOPPED)
+        self.assertEqual(final.last_error, "")
+        rows = [json.loads(line) for line in
+                (Path(self.config.journal_root) / (final.session_id + ".jsonl")).read_text().splitlines()]
+        waiting = [r for r in rows if r["event"] == "session_drain_waiting_for_disk"]
+        self.assertEqual(len(waiting), 1)
+        self.assertIsNone(waiting[0]["disk_free_gb"])
+
+    def test_capture_resumes_only_above_the_margin(self):
+        free_gb = [0.0]
+        service = self.make_session(disk_free=lambda: free_gb[0])
+        service.select_source("front")
+        service.start_session("")
+        self.wait_until(lambda: service.get_status().state == SESSION_DISK_PAUSED)
+        free_gb[0] = self.config.min_free_disk_gb + 0.1  # above the red line, below red line + margin
+        time.sleep(1.5)
+        self.assertEqual(service.get_status().state, SESSION_DISK_PAUSED)
+        self.assertEqual(self.capture_clients, [])
+        self.assertTrue(service.diagnostics_snapshot()["disk_redline"])
+        free_gb[0] = 100.0
+        self.wait_until(lambda: service.get_status().state == SESSION_RUNNING)
+        self.assertFalse(service.diagnostics_snapshot()["disk_redline"])
+        service.stop_all(discard_queue=True)
+
     def test_second_stop_while_draining_discards_queue(self):
         backend = FakeBackend(block_first=True)
         service = self.make_session(backend=backend)

@@ -1,7 +1,7 @@
 """Onboard delivery package (drone3d_onboard.export) as a recon input.
 
 Frames are the package keyframes in package order; K is the shared CameraInfo K.
-Poses are the landing-BA cameras when the package records a completed onboard BA,
+Poses are the landing-BA cameras when the package holds a completed landing BA,
 otherwise the onboard LIO frame_pose poses. Both are metric camera-to-world.
 """
 
@@ -9,11 +9,36 @@ from pathlib import Path
 import json
 import numpy as np
 
+from .common import digest
+
+
+def landing_ba(package, meta):
+    """The completed landing BA of the package as a dict with its ``poses`` path, or None.
+
+    Since 2026-12-01 drone3d_onboard.ba writes onboard_ba/record.json and leaves manifest.json as
+    exported; earlier runs put an ``onboard_ba`` section into manifest.json.
+    """
+    record = Path(package) / 'onboard_ba' / 'record.json'
+    if record.is_file():
+        ba = json.loads(record.read_text())
+        if ba.get('manifest_sha256') != digest(Path(package) / 'manifest.json'):
+            raise ValueError('onboard_ba/record.json was written for another manifest.json')
+        poses = ba.get('poses', '')
+        if poses not in ba.get('hashes', {}) or digest(Path(package) / poses) != ba['hashes'][poses]:
+            raise ValueError(f'{poses} does not match onboard_ba/record.json')
+        return ba if ba.get('completed') else None
+    ba = meta.get('onboard_ba')
+    return ba if ba and ba.get('completed') else None
+
 
 def files(package):
     package = Path(package)
     manifest = json.loads((package / 'manifest.json').read_text())
-    return [package / 'manifest.json'] + [package / name for name in sorted(manifest['hashes'])]
+    paths = [package / 'manifest.json'] + [package / name for name in sorted(manifest['hashes'])]
+    record = package / 'onboard_ba' / 'record.json'
+    if record.is_file():
+        paths += [record] + [package / name for name in sorted(json.loads(record.read_text())['hashes'])]
+    return paths
 
 
 def load(package):
@@ -25,13 +50,14 @@ def load(package):
     with np.load(package / 'poses.npz', allow_pickle=False) as z:
         ids, stamps, c2w, K = z['frame_ids'], z['timestamp_ns'], z['c2w'], z['K']
     source = 'onboard LIO frame_pose'
-    ba = meta.get('onboard_ba')
-    if ba and ba.get('completed'):
+    ba = landing_ba(package, meta)
+    if ba is not None:
         with np.load(package / ba['poses'], allow_pickle=False) as z:
             if not np.array_equal(z['frame_ids'], ids):
                 raise ValueError('Landing BA cameras do not match package frames')
             c2w = z['c2w']
-        source = 'landing global BA'
+        failed = sorted(k for k, ok in (ba.get('quality_checks') or {}).items() if not ok)
+        source = 'landing global BA' + (' (quality checks failed: %s)' % ', '.join(failed) if failed else '')
     if not np.allclose(K, K[0]):
         raise ValueError('Delivery frames do not share one camera')
     width, height = meta['resolution']

@@ -48,6 +48,8 @@ g4_frame_scales: true
 
 重建 profile 设置 `image_resolution: 384`、`frame_group_size: 40`、`load_mode: max_size`。1280×720 输入对应 384×224 模型深度。保留完整原图快照，不能只留模型缩图。
 
+运行期内存保护（`runtime_memory_guard_enabled`）：窗口处理中可用内存低于 1 GiB，或可用内存不到总量四分之一时交换区比开始时多用 1 GiB，就停掉这个窗口、会话暂停等 RESUME（采集也一起停）。`result_root/runtime_memory_guard.jsonl` 记每个窗口开始、触发和结束三类行，结束行里有这个窗口处理期间的最低可用内存。`resource_limits` 只在窗口开始前查一次，管不到处理中的内存骤降。bag 回放配置一直开着；NX 台架配置和模板从 2026-12-01 起也开，台架上还没跑过：上机后先在相机和 FAST-LIO 同时运行时整段跑一次，看结束行里的最低可用内存离 1 GiB 有多远，再决定能不能这样飞。
+
 共享帧取 G4 允许的最小值 5（2026-11-03 起，之前为 10）：每窗 40 帧中 35 帧是新帧，同样的关键帧需要的窗口少约 14%，NX 上新帧吞吐高约 17%。本机 A/B（office_gs_04 第 60–660 s，1300 个关键帧，交付点云对 office_gs_04 雷达参照地图的全部点最近邻距离，恒等变换）：
 
 | 配置 | 窗口 | P50 | P90 | <5 cm |
@@ -149,7 +151,8 @@ TF 使用 [新机体—相机外参](../../../docs/CAMERA_EXTRINSIC.md)：平移
 ```bash
 python3 -m drone3d_onboard.export \
   --records-root /absolute/results/sessions --session s0123456789abcdef0123456789abcdef \
-  --capture-profile /absolute/capture.yaml --output /absolute/session_delivery
+  --capture-profile /absolute/capture.yaml --output /absolute/session_delivery \
+  --journal-root /absolute/session_journal
 ```
 
 导出默认先做回访约束（[recon_core](../../../../recon_core/README.md) 的 `revisit.py`）：用别的窗口也看到的同一处表面（相邻窗口，或隔一段时间从别处再次看到），给每帧再解一个深度尺度修正量，然后才融合。只改深度尺度，不改位姿；与别的窗口没有共同表面的帧保持原尺度。`--no-revisit` 关闭这一步：点云、深度缓存和各数组与此前的导出相同，`poses.npz` 不含 `revisit_log_scale`。在线点云（`SessionFusion`）不做这一步。
@@ -158,7 +161,7 @@ python3 -m drone3d_onboard.export \
 
 交付目录包括：
 
-- `manifest.json`：版本 1、米制 Z-up、c2w 约定、新外参、偏移位置/取值、全尺寸 CameraInfo（含畸变）、采集参数、窗口清单和 SHA-256。
+- `manifest.json`：版本 1、米制 Z-up、c2w 约定、新外参、偏移位置/取值、全尺寸 CameraInfo（含畸变）、采集参数、窗口清单和 SHA-256，以及 `windows_missing`：这次飞行里没进交付包的窗口号和原因（缺位姿、采集失败、重建失败、STOP 时被丢弃）。导出必须给 `--journal-root`（连续会话 profile 的 `journal_root`）：窗口的结局只完整地记在会话日志里，尤其是最后一个交付窗口之后丢的窗口（再发一次 STOP 丢弃的排队窗口、内存保护停掉的窗口）。确实没有日志时写 `--no-journal`，这时只能从交付窗口之间的空号找出缺的窗口（窗口号把失败的窗口也算在内）。`windows_missing_checked_against` 写明这次是按哪种方式查的，导出命令也会把缺的窗口逐个打印出来。STOP 时还没采完的那个窗口不在其中。交付包校验通过只说明包本身完整，飞行有没有缺段看这一项。
 - `keyframes/NNNNNN.jpg`：CameraInfo 分辨率的原尺寸图像（本机台架为 1280×720），JPEG q95。
 - `poses.npz`：`frame_ids`（交付包连续编号）、`timestamp_ns`、`c2w`（Nx4x4）、`K`（Nx3x3）、`blur`、`revisit_log_scale`（每帧的回访修正量，对数尺度；`--no-revisit` 时没有这个数组）。原会话帧 ID 在 manifest 的 `source_frame_id` 中保留。
 - `windows/NNNNNN.npz`：每窗原始 Omega `depth` / `confidence`、`depth_scale`、`frame_depth_scale`（每模型帧一个；没有逐帧尺度时等于窗口尺度；本窗拥有的帧已乘上回访修正量，与 `cache/depth_m.npy` 相差不超过 float32 舍入；与上一窗共享的帧和 `depth_scale` 保持求解出的尺度）、模型分辨率 K、原帧 ID、时间、拥有帧索引。米制深度为原始深度乘该帧尺度，不乘第二次 gauge。
@@ -185,7 +188,11 @@ python3 -m drone3d_onboard.export \
 - 删除覆盖上面六类目录和标记本身。先把正式记录和地图后端输出都改名为 `.deleting-<sid>`（两个都成功才往下删，任一失败就把已改的改回来、这次不删这个会话），再删：会话从 Web 和导出里一步消失，不会出现“看起来完整、实际缺了快照或预测”的会话；然后删快照、worker 结果、共享帧缓存、会话日志，标记最后删。中途断电时剩下的部分由下一次清理找出来接着删。
 - 另外删除超过 `retention_orphan_grace_sec`（默认 1 天）、没有正式记录引用、也不属于保留会话的 worker 结果目录。残留的 `.drone3d-result-*` 暂存目录从名字看不出属于哪个会话，只在节点启动时（这个节点还没有会话在跑）按同一宽限删除；`STOP_ALL` 之后那次清理不动暂存目录，因为排空中的窗口可能正在写。
 
-想在自动清理之前腾出空间，可以按上面的说明手工删除已导出会话的六类目录。磁盘最终由 `min_free_disk_gb` 红线兜底。
+想在自动清理之前腾出空间，可以按上面的说明手工删除已导出会话的六类目录。磁盘最终由 `min_free_disk_gb` 红线兜底：低于红线时暂停新采集、不再启动新窗口，空间回到红线以上 0.5 GB 才恢复（留余量是为了不在红线附近来回切换）。
+
+**容量估算**（2026-12-01，按本机一次 118 窗回放的实际占用，NX 上没有量过）：每个窗口留下输入快照约 60 MB、模型输出约 106 MB、正式记录约 1 MB、地图后端约 14 MB（其中在线点云缓存约 12 MB），共约 0.18 GB；这些是源数据，处理完也不删，导出并经自动清理后才释放。交付包导出在同一块盘上时，每个窗口再占约 0.04 GB（这次 118 窗的交付包 5.2 GB）。NX 上每 15.8 s 来一个新窗口（2026-11-03 实测），每分钟飞行约 4 个窗口，连交付包约 0.9 GB。飞行前按航时备足空间。
+
+STOP 之后会话先把排队的窗口处理完再停（[G4_INTEGRATION.md](G4_INTEGRATION.md)）。处理期间磁盘低于红线时，排队的窗口启动不了，而会话里没有别的东西会释放空间，STOP 就一直等着：状态里的 `last_error` 会写明还剩几个窗口、现在剩多少空间、到多少才继续，日志记一条 `session_drain_waiting_for_disk`。这时要么腾出空间（会自动继续），要么再发一次 STOP 放弃这些窗口（会话停下时这条提示清掉，丢弃的窗口进交付包的 `windows_missing`）。
 
 ## 4. 落地全局 BA
 
@@ -202,7 +209,7 @@ systemd-run --user --scope -q -p MemoryMax=16G \
 
 直接调用 `recon.poses.prior.reconstruct`（与离线端精化同一份代码）：时序邻居 15、空间半径 1.5 m/45°、每帧最多 30 空间邻居；SIFT 与 XFeat 匹配集合合并；固定内参、σ=0.05 m 笛卡尔 LIO 位置先验；16→8→4 px 三轮三角化、BA、过滤，三角化角度下限 1.5°、每轮最多 100 次迭代。没有固定相机，沿用全局 G 的 pose-prior adjuster；该接口会先全局对齐，因此不能拿来实现锚定相机。只要求解 usable，不把迭代上限写成已收敛。
 
-结果保存在 `onboard_ba/`：`cameras.npz`、`model_prior/` 稀疏模型、各轮求解记录、合并数据库、`timing_quality.json`、`epipolar.json`。成功后原子更新交付 manifest 的 `onboard_ba` 位姿/模型入口、质量判据及新文件哈希；质量不达标也如实记录，不能仅凭命令退出0宣称验收通过。已有结果拒绝覆盖。BA 所有输入相机保留，有观测比例另算，不能以注册数量冒充视觉约束覆盖率。相邻 Sampson 指标先算每个匹配对内 sqrt-Sampson 中位，再取 pair 间 P50/P90；这些是 BA 输入匹配，不是独立真值。
+结果保存在 `onboard_ba/`：`cameras.npz`、`model_prior/` 稀疏模型、各轮求解记录、合并数据库、`timing_quality.json`、`epipolar.json`。成功后最后一步原子写入 `onboard_ba/record.json`：位姿/模型入口、质量判据、`onboard_ba/` 里各文件的哈希，以及交付包 `manifest.json` 的 SHA-256（离线端读交付包时核对它，对不上就拒绝）。交付包的 `manifest.json` 不改：自动清理按导出时记下的哈希核对它，2026-12-01 之前的版本把 BA 结果写回 `manifest.json`，做过 BA 的会话因此再也不会被自动清理，那样的旧交付包要手工删除源会话。离线端两种写法都能读（读新写法要 2026-12-01 及以后的离线代码，旧代码会静默改用 LIO 位姿，`prepare/delivery.json` 的 `pose_source` 能看出来），读之前核对 `record.json` 里 `cameras.npz` 的哈希；质量判据没过时照样用 BA 位姿，但 `pose_source` 里写明哪几条没过；质量不达标也如实记录，不能仅凭命令退出0宣称验收通过。已有结果拒绝覆盖。BA 所有输入相机保留，有观测比例另算，不能以注册数量冒充视觉约束覆盖率。相邻 Sampson 指标先算每个匹配对内 sqrt-Sampson 中位，再取 pair 间 P50/P90；这些是 BA 输入匹配，不是独立真值。
 
 此参考 BA 接受零畸变共享 PINHOLE 相机；非零畸变必须先做经验证的去畸变，不会忽略畸变继续求解。
 

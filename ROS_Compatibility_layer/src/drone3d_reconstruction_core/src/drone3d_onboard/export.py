@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import sys
 from pathlib import Path
 import numpy as np
 from .common import dump, digest
@@ -9,7 +10,35 @@ from recon_core.ply import write_ply
 from .session import frame_depth_scale, fuse_session
 
 
-def export_session(records_root, session_id, destination, capture_profile, max_points=1000000, revisit=True):
+def missing_windows(delivered, journal=None):
+    """Windows of the session that are not in the package: ([{window_index, reason}], what was checked).
+
+    Window numbers count every window the session captured, failed ones included, so a number below the last
+    delivered window without a formal record failed or was discarded. Windows after the last delivered one are
+    only known from the session journal (``journal_root/<sid>.jsonl``), which also gives the reasons.
+    """
+    delivered = {int(i) for i in delivered}
+    seen = set(range(max(delivered) + 1)) if delivered else set()
+    reasons = {}
+    checked = 'gaps between delivered windows only (run without the session journal)'
+    if journal is not None:
+        checked = 'session journal'
+        # A journal cut short by a power loss can end inside a character.
+        for line in Path(journal).read_text(encoding='utf-8', errors='replace').splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict) and isinstance(event.get('window_index'), int):
+                seen.add(event['window_index'])
+                if event.get('reason'):
+                    reasons[event['window_index']] = str(event['reason'])
+    return [dict(window_index=i, reason=reasons.get(i, 'no formal record: failed, discarded at STOP, or its record is invalid'))
+            for i in sorted(seen - delivered)], checked
+
+
+def export_session(records_root, session_id, destination, capture_profile, max_points=1000000, revisit=True,
+                   journal_root=None):
     import cv2
     import yaml
     from drone3d_reconstruction_core.continuous_web import _formal_records_for
@@ -28,6 +57,11 @@ def export_session(records_root, session_id, destination, capture_profile, max_p
         raise ValueError('Delivery requires the pose time offset to be applied at capture')
     capture = yaml.safe_load(Path(capture_profile).read_text())
     records = _formal_records_for(session_id, Path(records_root))
+    journal = None if journal_root is None else Path(journal_root)/(session_id + '.jsonl')
+    if journal is not None and not journal.is_file():
+        raise FileNotFoundError('Session journal not found: ' + str(journal))
+    # A package that verifies is not a flight without gaps: list what is missing.
+    missing, missing_checked = missing_windows([r['window_index'] for r in records], journal)
     # The formal windows this package is built from; automatic retention compares them with
     # the session's records before deleting anything (a later window was never delivered).
     exported_windows = {int(r['window_index']): sha256_file(Path(records_root)/session_id/('window-%04d' % int(r['window_index']))/'provenance.json')
@@ -99,6 +133,7 @@ def export_session(records_root, session_id, destination, capture_profile, max_p
         body_from_camera=ext, resolution=[shared['width'], shared['height']], jpeg_quality=95, camera_info=camera_infos,
         camera_info_shared_for_frames=filled,
         capture_profile=capture, backend_profile=profile, frames=frames, windows=window_list, fusion=fusion,
+        windows_missing=missing, windows_missing_checked_against=missing_checked,
         pose_time_offset_stage='capture', backend_additional_offset_ms=0,
         pose_offset_policy='Deduplicated dense LIO interpolation at RGB + pose_time_offset_ms; frames without a bracketing pose are not exported',
         hashes={str(p.relative_to(destination)):digest(p) for p in files})
@@ -165,6 +200,11 @@ def main():
     p.add_argument('--capture-profile', required=True, type=Path)
     p.add_argument('--max-points', type=int, default=1000000)
     p.add_argument('--no-revisit', action='store_true', help='Keep the frame scales of the last revision (skip recon_core.revisit)')
+    journal = p.add_mutually_exclusive_group(required=True)
+    journal.add_argument('--journal-root', type=Path,
+                         help='journal_root of the continuous profile: the manifest lists every window of the flight missing from the package, with its reason')
+    journal.add_argument('--no-journal', action='store_true',
+                         help='without the journal only gaps between delivered windows are found, not windows lost at the end of the flight')
     p.add_argument('--wait-stop-service', help='Optional ROS service: export automatically after this session reaches STOPPED')
     p.add_argument('--wait-timeout-sec', type=float, default=86400.)
     args = p.parse_args()
@@ -185,7 +225,10 @@ def main():
             if rospy.is_shutdown() or time.monotonic() >= deadline:
                 raise TimeoutError('Session did not reach STOPPED before export deadline')
             time.sleep(1)
-    export_session(args.records_root, args.session, args.output, args.capture_profile, args.max_points, not args.no_revisit)
+    manifest = export_session(args.records_root, args.session, args.output, args.capture_profile, args.max_points,
+                              not args.no_revisit, args.journal_root)
+    for row in manifest['windows_missing']:
+        print('window %d is not in the package: %s' % (row['window_index'], row['reason']), file=sys.stderr)
 
 
 if __name__ == '__main__':

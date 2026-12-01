@@ -119,6 +119,9 @@ _MEMORY_GUARD_PATTERN = re.compile(
 )
 
 _DISK_REDLINE_ERROR = "disk redline reached; new capture paused"
+_DISK_WORKER_ERROR = "disk redline reached; worker startup delayed"
+# What stays below the red line resumes only this far above it, so it does not flap at the line.
+DISK_RESUME_MARGIN_GB = 0.5
 
 # 一个窗口送去重建的帧里，没有关联上位姿（pose_valid 为假）的帧所占比例的上限；
 # 严格大于时该窗口判失败、不提交重建。维护者 2026-11-23 决定：办公室那次飞行
@@ -212,6 +215,7 @@ class ContinuousSession:
             result_publisher if result_publisher is not None else publish_formal_record
         )
         self._worker_disk_blocked = False
+        self._drain_disk_reported = False
         self._fifo_bytes = 0
         self._fatal_oom = False
         self._last_alignment_state = COORDINATE_MODEL_LOCAL_UNALIGNED
@@ -370,6 +374,7 @@ class ContinuousSession:
             self._resume_in_progress = False
             self._resume_token = None
             self._worker_disk_blocked = False
+            self._drain_disk_reported = False
             self._fifo_bytes = 0
             self._last_alignment_state = COORDINATE_MODEL_LOCAL_UNALIGNED
             self._formal_windows = 0
@@ -1081,6 +1086,9 @@ class ContinuousSession:
                         "session_id": self._session_id,
                         "reason": self._last_error,
                     })
+            if self._last_error.startswith(_DISK_WORKER_ERROR):
+                # The queue that waited for disk space is gone; the message would only mislead.
+                self._last_error = ""
             self._state = SESSION_STOPPED
             self._stopping = True
             self._write_journal(
@@ -1250,7 +1258,9 @@ class ContinuousSession:
                 "last_error": status.last_error,
                 "min_free_disk_gb": status.min_free_disk_gb,
                 "disk_free_gb": status.disk_free_gb,
-                "disk_redline": self._disk_low_locked(),
+                "disk_redline": self._disk_low_locked(
+                    resuming=self._state == SESSION_DISK_PAUSED or self._worker_disk_blocked
+                ),
                 "worker_disk_blocked": self._worker_disk_blocked,
                 "last_alignment_state": (COORDINATE_ODOM_LOCAL_APPROX
                     if self._g4_process is not None and self._g4_process.status().get("published_windows")
@@ -1283,12 +1293,36 @@ class ContinuousSession:
     def _scene_id(self, window_index: int) -> str:
         return f"cs-{self._session_id}-w{window_index}"
 
-    def _disk_low_locked(self) -> bool:
+    def _disk_low_locked(self, resuming: bool = False) -> bool:
+        """Below the red line; with ``resuming``, below the red line plus DISK_RESUME_MARGIN_GB."""
         free = self._disk_free_locked()
         if free != free:
             # 读不到剩余空间时 fail-closed：暂停新采集/新 worker 并告警。
             return True
-        return free < float(self._config.min_free_disk_gb)
+        margin = DISK_RESUME_MARGIN_GB if resuming else 0.0
+        return free < float(self._config.min_free_disk_gb) + margin
+
+    def _report_drain_waiting_for_disk_locked(self, free: float) -> None:
+        """STOP waits for the queue, and no window starts below the red line. Nothing in the session
+        frees space (snapshots and results are kept until the export), so say what is needed."""
+        queued = len(self._fifo)
+        start = float(self._config.min_free_disk_gb) + DISK_RESUME_MARGIN_GB
+        known = free == free
+        self._last_error = (
+            f"{_DISK_WORKER_ERROR}: STOP is waiting for {queued} queued window(s); "
+            + (f"{free:.1f} GB free, they start at {start:.1f} GB; " if known
+               else f"free disk space cannot be read, they start at {start:.1f} GB; ")
+            + "free space or send STOP again to discard them"
+        )
+        if not self._drain_disk_reported:
+            self._drain_disk_reported = True
+            self._write_journal({
+                "event": "session_drain_waiting_for_disk",
+                "session_id": self._session_id,
+                "pending": queued,
+                "disk_free_gb": free if known else None,
+                "min_free_disk_gb": float(self._config.min_free_disk_gb),
+            })
 
     def _disk_free_locked(self) -> float:
         try:
@@ -1363,7 +1397,7 @@ class ContinuousSession:
                     if self._stopping or self._fatal_oom or self._capture_stopped:
                         break
                     if self._state in (SESSION_RUNNING, SESSION_DISK_PAUSED):
-                        disk_low = self._disk_low_locked()
+                        disk_low = self._disk_low_locked(resuming=self._state == SESSION_DISK_PAUSED)
                         if self._state == SESSION_RUNNING and disk_low:
                             self._state = SESSION_DISK_PAUSED
                             self._last_error = _DISK_REDLINE_ERROR
@@ -1697,21 +1731,18 @@ class ContinuousSession:
                         and self._active_job_id is None
                         and self._fifo
                     ):
-                        if self._disk_low_locked():
+                        if self._disk_low_locked(resuming=self._worker_disk_blocked):
                             # 磁盘红线：不启动新 CUDA worker，保持 PENDING
                             # 队列原样；空间恢复后自动继续。
                             if not self._worker_disk_blocked:
                                 self._worker_disk_blocked = True
-                                self._last_error = (
-                                    "disk redline reached; worker startup delayed"
-                                )
+                                self._last_error = _DISK_WORKER_ERROR
+                            if self._capture_stopped:
+                                self._report_drain_waiting_for_disk_locked(self._disk_free_locked())
                             record = None
                         else:
                             self._worker_disk_blocked = False
-                            if (
-                                self._last_error
-                                == "disk redline reached; worker startup delayed"
-                            ):
+                            if self._last_error.startswith(_DISK_WORKER_ERROR):
                                 self._last_error = ""
                             record = self._fifo.pop(0)
                             self._fifo_bytes -= record.snapshot_bytes

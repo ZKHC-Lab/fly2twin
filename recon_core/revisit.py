@@ -9,11 +9,17 @@ the scales are solved:
 * members: the points the fusion keeps (the check of ``fusion.frame_points``) on every
   second column of its pixel grid, each with the surface normal of its depth map turned
   towards its camera; grouped by the window that owns the frame.
-* matches: a sample of each window's points is matched to the nearest point of the OTHER
+* matches: a sample of each window's points looks for the nearest point q of the OTHER
   windows (within a gate, normals within about 53 deg of each other, so the two faces of a
-  thin wall never match). A match between frames i and j with target normal n gives the
-  point-to-plane residual r = n . (p - q); scaling frame i's depth by exp(x_i) moves p along
-  its viewing ray, so r changes by n . (p - c_i) x_i.
+  thin wall never match); q only says which frame j saw that place. The target of the match
+  is frame j's own surface where p appears in its image (projective association): the point
+  of its depth map at that pixel, with that pixel's normal n. A match between frames i and j
+  gives the point-to-plane residual r = n . (p - q_j), within the gate; scaling frame i's
+  depth by exp(x_i) moves p along its viewing ray, so r changes by n . (p - c_i) x_i. The same
+  gap is measured from the other side, q against frame i's surface where q appears, and the
+  two must agree within ``AGREE_M``. Matching to the nearest point alone, two windows that
+  each saw one level of a step (a desk edge, a recessed panel) matched the two levels across
+  the edge and pulled them together: an 8 cm step came out 3 mm.
 * solve: one sparse least-squares problem over all frames, sum of Huber-weighted
   (r + a_i x_i - a_j x_j)^2, with every correction pulled to zero (``SIGMA_PRIOR``) and to
   the corrections of its neighbours in time inside the window (``SIGMA_TEMPORAL``).
@@ -43,6 +49,7 @@ SOURCE_POINTS = 30000  # points of a window that look for matches
 TARGET_POINTS = 500000  # points of the other windows they are matched against
 MIN_POINTS = 2000  # a window (or its surroundings) with fewer points is skipped
 MARGIN_M = 0.3  # the other windows' points are taken from the window's box plus this
+AGREE_M = 0.03  # the gap seen from frame j and from frame i, opposite signs, must agree within this
 
 
 def member_points(poses, K, depth, good, step=MEMBER_STEP):
@@ -87,6 +94,52 @@ def _thin(index, limit):
 def _rows(first, frames):
     """Pool rows of ``frames`` (ascending), concatenated."""
     return np.concatenate([np.arange(first[f], first[f + 1]) for f in frames]) if len(frames) else np.zeros(0, np.int64)
+
+
+def surface_on_ray(points, frames, poses, K, depth, sig):
+    """Frame ``frames[k]``'s own surface where world point ``points[k]`` appears in its image.
+
+    Returns (world points (n, 3), unit normals facing the camera (n, 3), valid (n,)): the depth
+    of that pixel times the frame's current correction ``exp(sig)``, along the pixel's ray, and
+    the normal of the depth map there by central differences (one-sided at the border), as in
+    ``member_points``. Pixel centres are at integer coordinates. Not valid where the point
+    projects outside the image or behind the camera, or the depth there is not positive.
+    """
+    n = len(points)
+    target, normal, ok = np.zeros((n, 3)), np.zeros((n, 3)), np.zeros(n, bool)
+    if not n:
+        return target, normal, ok
+    R, c = poses[frames, :3, :3], poses[frames, :3, 3]
+    cam = np.einsum("nji,nj->ni", R, points - c)  # R^T (p - c)
+    z = cam[:, 2]
+    Kf = K[frames]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        u = np.rint(Kf[:, 0, 0] * cam[:, 0] / z + Kf[:, 0, 2])
+        v = np.rint(Kf[:, 1, 1] * cam[:, 1] / z + Kf[:, 1, 2])
+    H, W = depth.shape[1:]
+    inside = np.flatnonzero((z > 0) & (u >= 0) & (u < W) & (v >= 0) & (v < H))
+    if not len(inside):
+        return target, normal, ok
+    f, row, col = frames[inside], v[inside].astype(np.int64), u[inside].astype(np.int64)
+    Ki, scale = Kf[inside], np.exp(sig[f])
+
+    def lift(r, cc):
+        d = np.asarray(depth[f, r, cc], np.float64) * scale
+        return np.stack([(cc - Ki[:, 0, 2]) / Ki[:, 0, 0] * d, (r - Ki[:, 1, 2]) / Ki[:, 1, 1] * d, d], -1)
+
+    here = lift(row, col)
+    across = np.cross(
+        lift(row, np.minimum(col + 1, W - 1)) - lift(row, np.maximum(col - 1, 0)),
+        lift(np.minimum(row + 1, H - 1), col) - lift(np.maximum(row - 1, 0), col),
+    )
+    length = np.linalg.norm(across, axis=1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        nrm = across / length[:, None]
+    nrm[np.sum(nrm * here, axis=1) > 0] *= -1
+    target[inside] = np.einsum("nij,nj->ni", R[inside], here) + c[inside]
+    normal[inside] = np.einsum("nij,nj->ni", R[inside], nrm)
+    ok[inside] = (here[:, 2] > 0) & (length > 0) & np.isfinite(here).all(axis=1) & np.isfinite(nrm).all(axis=1)
+    return target, normal, ok
 
 
 def frame_log_scale_corrections(
@@ -169,15 +222,22 @@ def frame_log_scale_corrections(
             distance, nearest = cKDTree(q).query(p, distance_upper_bound=gate)
             hit = np.flatnonzero(np.isfinite(distance))
             nearest = nearest[hit]
-            nt = normal[other[nearest]].astype(np.float64)
-            ok = np.sum(normal[src[hit]] * nt, axis=1) > NORMAL_DOT
-            hit, nearest, nt = hit[ok], nearest[ok], nt[ok]
+            ns, nq = normal[src[hit]].astype(np.float64), normal[other[nearest]].astype(np.float64)
+            ok = np.sum(ns * nq, axis=1) > NORMAL_DOT
+            hit, nearest, ns = hit[ok], nearest[ok], ns[ok]
             fi, fj = frame[src[hit]], frame[other[nearest]]
+            # Frame j's own surface where p appears, and frame i's own surface where q appears.
+            target, nt, ok = surface_on_ray(p[hit], fj, poses, K, depth, sig)
+            back, nb, seen = surface_on_ray(q[nearest], fi, poses, K, depth, sig)
+            r = np.sum(nt * (p[hit] - target), axis=1)
+            ok &= seen & (np.sum(ns * nt, axis=1) > NORMAL_DOT) & (np.sum(nb * nt, axis=1) > NORMAL_DOT)
+            ok &= (np.abs(r) <= gate) & (np.abs(r + np.sum(nb * (q[nearest] - back), axis=1)) <= AGREE_M)
+            hit, target, nt, r, fi, fj = hit[ok], target[ok], nt[ok], r[ok], fi[ok], fj[ok]
             I.append(fi)
             J.append(fj)
-            RR.append(np.sum(nt * (p[hit] - q[nearest]), axis=1))
+            RR.append(r)
             AI.append(np.sum(nt * (p[hit] - centers[fi]), axis=1))
-            AJ.append(np.sum(nt * (q[nearest] - centers[fj]), axis=1))
+            AJ.append(np.sum(nt * (target - centers[fj]), axis=1))
         matches = int(sum(len(r) for r in RR))
         if not matches:
             break

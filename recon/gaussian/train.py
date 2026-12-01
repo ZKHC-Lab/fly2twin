@@ -4,6 +4,7 @@
 from dataclasses import asdict
 from functools import lru_cache
 import json
+import os
 import time
 import random
 import resource
@@ -13,7 +14,7 @@ import torch.nn.functional as F
 import gsplat
 from .strategy import BaselineStrategy
 from fused_ssim import fused_ssim
-from .render import initialize, render
+from .render import initialize, parameters, render
 from .losses import DEPTH_LOSSES, anisotropy
 from .schedule import schedule
 from recon.io.common import ahead, dump
@@ -25,6 +26,20 @@ def memory_stats():
         peak_reserved_gib=torch.cuda.max_memory_reserved() / 2**30,
         peak_cpu_rss_gib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20,
     )
+
+
+CHECKPOINT = 'checkpoint.pt'
+
+
+def save_checkpoint(path, state):
+    """Write in one step: a checkpoint on disk is always whole."""
+    temporary = path.with_name(path.name + '.tmp')
+    torch.save(state, temporary)
+    os.replace(temporary, path)
+
+
+def same_config(a, b):
+    return json.dumps(a, sort_keys=True, default=str) == json.dumps(b, sort_keys=True, default=str)
 
 
 def train(data, out, folder, image, settings):
@@ -120,12 +135,41 @@ def train(data, out, folder, image, settings):
     order_rng = np.random.default_rng(seed)
     if settings.get('discard_initial_permutation', False):
         order_rng.permutation(len(train_ids))
+    # Every `checkpoint_every` steps the whole training state goes to checkpoint.pt (one file, replaced each time,
+    # deleted when training ends). A train stage that stopped with one in its folder continues from it.
+    every = int(settings.get('checkpoint_every', 10000))
+    visits, counts, first, before = np.zeros(len(train_ids), np.int64), {}, 0, 0.0
+    if (out / CHECKPOINT).is_file():
+        saved = torch.load(out / CHECKPOINT, map_location='cpu', weights_only=False)
+        if not same_config(saved['config'], config):
+            raise ValueError(f'{out / CHECKPOINT} was written by another training configuration')
+        splats, optimizers = parameters(saved['splats'], data['scene_scale'])
+        scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizers['means'], gamma=0.01 ** (1 / steps))
+        for name, optimizer in optimizers.items():
+            optimizer.load_state_dict(saved['optimizers'][name])
+        scheduler.load_state_dict(saved['scheduler'])
+        strategy.check_sanity(splats, optimizers)
+        state = {k: v.cuda() if torch.is_tensor(v) else v for k, v in saved['strategy_state'].items()}
+        if camera is not None:
+            camera.load_state_dict(saved['camera'])
+            camera_optimizer.load_state_dict(saved['camera_optimizer'])
+        random.setstate(saved['python_rng'])
+        np.random.set_state(saved['numpy_rng'])
+        torch.set_rng_state(saved['torch_rng'])
+        torch.cuda.set_rng_state_all(saved['cuda_rng'])
+        order_rng.bit_generator.state = saved['order_rng']
+        visits, counts, first, before = saved['visits'], saved['counts'], saved['step'], saved['seconds']
+        print(json.dumps(dict(resumed_from_step=first, checkpoint=str(out / CHECKPOINT))), flush=True)
+    epoch_rng = {}  # the state of order_rng before each epoch's permutation was drawn
 
     def sequence():
-        for step in range(steps):
-            if step % len(train_ids) == 0:
+        order = None
+        for step in range(first, steps):
+            epoch, place = divmod(step, len(train_ids))
+            if order is None or place == 0:
+                epoch_rng[epoch] = order_rng.bit_generator.state
                 order = order_rng.permutation(len(train_ids))
-            local = int(order[step % len(train_ids)])
+            local = int(order[place])
             yield local, int(train_ids[local])
 
     def inputs(item):
@@ -136,11 +180,10 @@ def train(data, out, folder, image, settings):
         d, mask = prior(index) if depth_lambda else (None, None)
         return local, index, frame, rgb, d, mask, int(mask.sum()) if depth_lambda else 0
 
-    visits, counts = np.zeros(len(train_ids), np.int64), {}
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
-    start = time.perf_counter()
-    for step, (local, index, frame, rgb, d, mask, pixels) in enumerate(ahead(sequence(), inputs, workers)):
+    start = time.perf_counter() - before
+    for step, (local, index, frame, rgb, d, mask, pixels) in enumerate(ahead(sequence(), inputs, workers), first):
         target = torch.from_numpy(rgb).cuda().float()[None] / 255
         if depth_lambda:
             counts[frame] = pixels
@@ -196,6 +239,27 @@ def train(data, out, folder, image, settings):
             )
             dump(out / 'progress.json', row)
             print(json.dumps(row), flush=True)
+        if every and (step + 1) % every == 0 and step + 1 < steps:
+            # The loader draws the order ahead of training: keep the generator state of the next step's epoch.
+            following = (step + 1) // len(train_ids)
+            save_checkpoint(out / CHECKPOINT, dict(
+                step=step + 1,
+                seconds=time.perf_counter() - start,
+                config=config,
+                splats={k: v.detach().cpu() for k, v in splats.items()},
+                optimizers={k: o.state_dict() for k, o in optimizers.items()},
+                scheduler=scheduler.state_dict(),
+                strategy_state={k: v.detach().cpu() if torch.is_tensor(v) else v for k, v in state.items()},
+                camera=None if camera is None else camera.state_dict(),
+                camera_optimizer=None if camera is None else camera_optimizer.state_dict(),
+                python_rng=random.getstate(),
+                numpy_rng=np.random.get_state(),
+                torch_rng=torch.get_rng_state(),
+                cuda_rng=torch.cuda.get_rng_state_all(),
+                order_rng=epoch_rng.get(following, order_rng.bit_generator.state),
+                visits=visits.copy(),
+                counts=dict(counts),
+            ))
     torch.cuda.synchronize()
     stats = dict(
         completed_steps=steps,
@@ -207,6 +271,8 @@ def train(data, out, folder, image, settings):
         max_frame_visits=int(visits.max()),
         **memory_stats(),
     )
+    if first:
+        stats['resumed_from_step'] = first
     dump(out / 'train_stats.json', stats)
     dump(out / 'prior_pixels.json', counts)
     pose_state = None
@@ -227,3 +293,5 @@ def train(data, out, folder, image, settings):
         out / 'final.pt',
     )
     np.savez(out / 'train_visits.npz', frame_ids=data['frame_ids'][train_ids], visits=visits)
+    for name in (CHECKPOINT, CHECKPOINT + '.tmp'):
+        (out / name).unlink(missing_ok=True)

@@ -237,6 +237,12 @@ def pose(cfg, out, root):
     settings = cfg.get('pose', {})
     provider = settings.get('provider', 'external' if 'c2w' in data else 'colmap')
     refine = settings.get('refine', 'none')
+    metric = settings.get('metric', {})
+    unitless = provider != 'external' or settings.get('units', 'meters') == 'arbitrary'
+    if unitless and metric.get('camera_height_m') is None and metric.get('speed_mps') is None:
+        from .config import UNITLESS
+
+        raise ValueError(UNITLESS.format(provider=provider))
     if provider == 'external':
         report = dict(
             provider=provider,
@@ -545,10 +551,11 @@ def run(cfg, through='export', only=None):
                     break
                 continue
             raise RuntimeError(f'Cached {stage} artifact changed; choose a fresh output directory')
-        if out.exists() and any(out.iterdir()):
+        resume = stage == 'train' and (out / 'checkpoint.pt').is_file()
+        if out.exists() and any(out.iterdir()) and not resume:
             raise RuntimeError(f'Incomplete stage {stage} at {out}; inspect it and choose a fresh output directory')
         out.mkdir(exist_ok=True)
-        print(f'{stage}: running', flush=True)
+        print(f'{stage}: {"resuming from its checkpoint" if resume else "running"}', flush=True)
         functions[stage](cfg, out, root)
         outputs = {str(p.relative_to(out)): digest(p) for p in sorted(out.rglob('*')) if p.is_file()}
         dump(marker, dict(fingerprint=key, outputs=outputs))

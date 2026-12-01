@@ -3,6 +3,10 @@ output: ../../outputs/image_only
 pose:
   provider: colmap
   refine: none
+  # SfM poses have no unit and the fusion works in metres: assume the cameras are 1.4 m above the floor
+  # (needs a floor below the cameras in the sparse points; pose/report.json records the assumption).
+  metric:
+    camera_height_m: 1.4
 depth:
   weights: models/vggt_omega_1b_512.pt
   resolution: [512, 288]

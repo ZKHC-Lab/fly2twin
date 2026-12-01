@@ -138,7 +138,7 @@ def test_registration_below_the_rate_is_rejected_and_the_rate_is_configurable(tm
         reconstruct({'frame_ids': np.arange(100)}, frames(tmp_path, 100), out, {})
     report = json.loads((out / 'report.json').read_text())
     assert report['unregistered_frames'] == [98, 99] and report['dropped_frames'] == [] and report['min_registration_rate'] == 0.99
-    base = dict(manifest='m.json', output='out')
+    base = dict(manifest='m.json', output='out', pose=dict(metric=dict(camera_height_m=1.4)))
     validate(dict(base, sfm=dict(min_registration_rate=0.9)))
     for bad in (0, 1.5, True, 'high'):
         with pytest.raises(ValueError, match='min_registration_rate'):

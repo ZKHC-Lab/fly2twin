@@ -13,7 +13,16 @@ def transform(translation, quaternion_xyzw):
 
 
 def deduplicate(times, positions, quaternions):
-    """Drop identical consecutive poses, never discard a pure rotation."""
+    """Drop a pose that repeats the one before it (position bit for bit, rotation matrix within 1e-12); never
+    discard a pure rotation.
+
+    Odometry republished faster than it is estimated repeats each estimate until the next one: in the two drone
+    recordings of 2026-11-23, nine in ten of the 100 Hz records repeat the previous pose (a new estimate every
+    100 ms). Keeping the copies would make the interpolated trajectory a staircase (still for 90 ms, then a jump);
+    keeping the first record of each run interpolates between the times the estimates arrived, and the image time
+    offset (`time_offset_ms`) was measured that way. A pose that really stays the same and then jumps is
+    interpolated as a slow move instead; odometry that is still being updated is never constant to the last bit.
+    """
     r = Rotation.from_quat(quaternions).as_matrix()
     keep = np.r_[
         True, np.any(np.diff(positions, axis=0) != 0, axis=1) | np.any(np.abs(np.diff(r, axis=0)) > 1e-12, axis=(1, 2))

@@ -103,6 +103,38 @@ class OnboardTests(unittest.TestCase):
             with np.load(root/'delivery/windows/000000.npz') as data:np.testing.assert_allclose(data['frame_depth_scale'],[2.*np.exp(.02)],rtol=1e-15)
             with np.load(root/'plain/windows/000000.npz') as data:np.testing.assert_array_equal(data['frame_depth_scale'],[2.])
             with np.load(root/'plain/poses.npz') as data:self.assertNotIn('revisit_log_scale',data.files)
+            self.assertEqual(manifest['windows_missing'], [])
+
+    def test_delivery_lists_the_windows_it_does_not_have(self):
+        import json
+        from drone3d_onboard.export import missing_windows
+        # Independent review 2026-11-28: a package that verifies can still miss part of the flight.
+        missing, checked = missing_windows([0, 1, 3, 4])
+        self.assertEqual([m['window_index'] for m in missing], [2])
+        self.assertIn('gaps between delivered windows', checked)
+        with tempfile.TemporaryDirectory() as d:
+            journal = Path(d)/'s.jsonl'
+            journal.write_text('\n'.join(json.dumps(e) for e in (
+                {'event': 'window_pending', 'window_index': 2},
+                {'event': 'window_failed', 'window_index': 2, 'reason': 'missing poses: 30 of 40 window frames have no pose'},
+                {'event': 'window_capture_failed', 'window_index': 5, 'reason': 'capture timed out'},
+                {'event': 'window_pending', 'window_index': 6},
+                {'event': 'session_stop', 'pending_after': 0})) + '\nnot json\n')
+            missing, checked = missing_windows([0, 1, 3, 4], journal)
+        self.assertEqual(checked, 'session journal')
+        self.assertEqual([(m['window_index'], m['reason'][:16]) for m in missing],
+                         [(2, 'missing poses: 3'), (5, 'capture timed ou'), (6, 'no formal record')])
+        # The command line makes the choice explicit: the journal, or knowingly without it.
+        import sys
+        from unittest.mock import patch
+        from drone3d_onboard import export
+        args = ['export', '--records-root', 'r', '--session', 's', '--output', 'o', '--capture-profile', 'c.yaml']
+        with patch.object(sys, 'argv', args), patch('sys.stderr'), self.assertRaises(SystemExit):
+            export.main()
+        with patch.object(sys, 'argv', args + ['--no-journal']), \
+                patch.object(export, 'export_session', return_value={'windows_missing': [{'window_index': 3, 'reason': 'x'}]}) as called:
+            export.main()
+        self.assertIsNone(called.call_args[0][6])
 
     def test_export_makes_every_created_directory_entry_durable_before_the_marker(self):
         import cv2, json
