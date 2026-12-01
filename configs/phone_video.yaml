@@ -25,8 +25,12 @@ sfm:
   overlap: 20
   loop_keyframes: 60
   loop_max_pairs: 600
-  # 2048 features per frame: same quality as 8192 on the three videos tried, BA three to five times faster.
-  max_features: 2048
+  # SIFT features per frame: a speed setting. 4096 against 2048 on twelve test videos: held-out PSNR
+  # -0.24 to +0.95 dB (mean +0.15), better on feature-rich outdoor videos. The pose stage takes longer:
+  # on an idle 22-core server 85 / 41 / 32 min at 4096 / 2048 / 1024 for the 4K lounge video, 91 / 65 / 38 min
+  # for a 95 s outdoor video; memory is the same (6.3-6.5 GiB). 1024 scored like 2048 on both videos.
+  # On a slower machine use 2048 or 1024.
+  max_features: 4096
   threads: 8
 pose:
   provider: vggt
