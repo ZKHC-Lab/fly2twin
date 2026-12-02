@@ -33,7 +33,7 @@ Incremental drone reconstruction · Interactive digital twin · Differentiable v
 - [Results](#results)
 - [Getting Started](#getting-started)
 - [Repository Structure](#repository-structure)
-- [Roadmap](#roadmap)
+- [Vision and Roadmap](#vision-and-roadmap)
 - [License](#license)
 - [Citation](#citation)
 - [Acknowledgements](#acknowledgements)
@@ -179,13 +179,27 @@ fly2twin/
 └── licenses/ · requirements-lock/ · THIRD_PARTY_NOTICES.md
 ```
 
-## Roadmap
+## Vision and Roadmap
+
+Fly2Twin aims at more than a good-looking 3D model. A robot that flies or walks through a space once should come back with a metric digital twin of it, and that twin should be directly usable for training and testing robots. These are the five directions we are working towards, each with where it stands today.
+
+| Direction | Goal | Today |
+| --- | --- | --- |
+| **Correct while flying** | Build the point cloud live during flight, and let later observations correct earlier poses and depth scales, so that a wall seen twice is never fused into two layers | Window scales are solved again for all windows whenever a new window arrives; the cross-window revisit constraint runs once, at export after landing |
+| **No LiDAR required** | Metric scenes from cameras alone, including high-altitude and open spaces where LiDAR gets no returns | Phone videos are reconstructed from images alone, with metric scale still coming from an assumed walking speed; drones still take their poses from LiDAR-inertial odometry |
+| **Train flight in the twin** | Train and test flight policies directly in reconstructed scenes, closing the loop from capture to reconstruction, training and real flight | Policies are trained in randomized obstacle scenes and evaluated in reconstructed ones (50 / 50 start–goal pairs without collision) |
+| **Complete unseen surfaces** | Fill occluded areas, back faces and tops with learned priors, so the scene looks complete from any viewpoint | An internal prototype has been validated on one office scene; it is not yet part of the open-source pipeline |
+| **More kinds of robots** | Extend differentiable-physics training to quadrupeds and other platforms. Foot contact switches on and off, so the physics is not differentiable; the idea is to fit real contact with a neural network that keeps the switch while letting gradients flow | Drones only |
+
+Near-term roadmap:
 
 - [x] Onboard incremental reconstruction on Jetson Orin NX
 - [x] Post-flight bundle adjustment and 3DGS training
 - [x] Browser viewer with drone piloting
 - [x] Policy evaluation inside reconstructed scenes (`recon sim`, 50 / 50)
+- [x] Image-only poses for phone videos, with the frame count following the camera motion
 - [ ] Onboard processing at capture rate
+- [ ] Revisit correction during flight
 - [ ] Training policies directly in reconstructed scenes
 - [ ] Multi-drone collaborative reconstruction
 - [ ] Legged robots
