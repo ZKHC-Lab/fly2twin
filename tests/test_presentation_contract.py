@@ -218,3 +218,54 @@ def test_drone_reference_export_quantization(scene_inputs):
     )
     assert (rows['rgba'][:, 3] == 127).all()
     np.testing.assert_array_equal(rows['scale'], np.full((2, 3), 2.0))
+
+
+def test_opening_view_is_the_viewers_pick_unless_that_view_shows_little(tmp_path):
+    import cv2
+
+    from recon.io.presentation import image_detail, opening_view
+
+    def camera(position, forward):
+        f = np.asarray(forward, float) / np.linalg.norm(forward)
+        right = np.cross(f, [0, 0, 1.0])
+        right /= np.linalg.norm(right)
+        c2w = np.eye(4)
+        c2w[:3, :3] = np.c_[right, np.cross(f, right), f]
+        c2w[:3, 3] = position
+        return c2w
+
+    # A walk along +x: cameras every 0.5 m. View 0 looks along the walk; view 1, 2 m behind it, too (more cameras
+    # ahead); the rest look sideways.
+    c2w = np.stack([camera([2.0, 0, 1.4], [1, 0, 0]), camera([0.0, 0, 1.4], [1, 0, 0])]
+                   + [camera([x, 0, 1.4], [0, 1, 0]) for x in np.arange(0.5, 8.01, 0.5)])
+    ids = list(range(100, 100 + len(c2w)))
+    assert opening_view(ids, c2w)['frame_id'] == 101  # the viewer's rule: most cameras 1-6 m ahead
+    shows = {1: 0.2}  # view 1 faces a blank wall
+    view = opening_view(ids, c2w, lambda i: shows.get(i, 0.7))
+    assert view['frame_id'] == 100
+    np.testing.assert_allclose(view['target'], [3.0, 0, 1.4])
+    gl = Rotation.from_quat(view['quaternion']).as_matrix()  # viewer camera: y up, looking along -z
+    np.testing.assert_allclose(-gl[:, 2], [1, 0, 0], atol=1e-12)
+    np.testing.assert_allclose(gl[:, 1], [0, 0, 1], atol=1e-12)
+    assert opening_view(ids[2:4], c2w[2:4], lambda i: 1 / 0)['frame_id'] == 102  # no camera ahead: no frame is read
+    assert opening_view([], np.zeros((0, 4, 4))) is None
+
+    flat = tmp_path / 'flat.png'
+    cv2.imwrite(str(flat), np.full((360, 640, 3), 200, np.uint8))
+    board = tmp_path / 'board.png'
+    cv2.imwrite(str(board), ((np.indices((360, 640)).sum(0) // 4 % 2) * 255).astype(np.uint8))
+    assert image_detail(flat) == 0.0 and image_detail(board) == 1.0
+
+
+def test_export_falls_back_to_the_viewers_rule_when_a_frame_does_not_decode(scene_inputs):
+    root, out, data = scene_inputs
+    frames = []
+    for f in data['frame_ids']:
+        path = root / f'{f}.jpg'
+        path.write_bytes(b'')  # exists, does not decode
+        frames.append(dict(frame_id=int(f), path=str(path)))
+    data['manifest'] = dict(data['manifest'], frames=frames)
+    data['c2w_m'][1, :3, 3] = [0, 0, 2.0]  # 2 m ahead of camera 0 (identity rotation: forward is +z)
+    export_scene(root, out, data)
+    scene = json.loads((out / 'scene.json').read_text())
+    assert scene['initial_view']['frame_id'] == 101  # camera 0 has camera 1 ahead

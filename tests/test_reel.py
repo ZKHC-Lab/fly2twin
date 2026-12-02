@@ -182,3 +182,17 @@ def test_color_overlays_and_gamma(tmp_path):
     c = dict(kind='color', rgb=[0, 0, 0], dur_s=1, overlays=[dict(png=str(overlay), t0=0, t1=1, fade=0)])
     im = clip_frame(c, 0.5, (16, 8), 30, {})
     assert (im[:, :, 0] == 255).all() and not im[:, :, 1:].any()
+
+
+def test_offpath_tally_counts_frames_and_whole_paths():
+    from recon.reel.api import tally
+
+    rows = [
+        dict(departure='side', A=8, B=2, C=0),
+        dict(departure='side', A=5, B=3, C=2),
+        dict(departure='side', A=None, B=None, C=None),  # rejected by the motion limits
+        dict(departure='back', A=0, B=0, C=10),
+    ]
+    t = tally(rows)
+    assert t['side'] == dict(tried=3, rejected=1, A=13 / 20, B=5 / 20, C=2 / 20, without_C=0.5)
+    assert t['back']['without_C'] == 0.0 and t['back']['C'] == 1.0

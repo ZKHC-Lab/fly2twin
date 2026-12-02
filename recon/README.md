@@ -18,6 +18,7 @@ recon run --config my_scene.yaml --through fuse
 ## 文档
 
 - [各步骤现在做什么（英文，从代码整理）](docs/PIPELINE.md)
+- [各阶段用时、提速的采纳流程与已试记录（英文）](docs/PERFORMANCE.md)
 - [安装与资源隔离](docs/INSTALL.md) · [输入、参数与输出契约](docs/INPUTS.md)
 - [镜头设计、覆盖度审核与剪辑](docs/REEL.md)
 - [激光雷达参照与点云距离评测](docs/LIDAR_EVAL.md)

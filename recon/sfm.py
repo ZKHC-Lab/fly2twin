@@ -14,7 +14,7 @@ from recon.io.common import dump
 
 # Feature and matching defaults per provider; the `sfm` config section overrides either.
 DEFAULTS = dict(
-    vggt=dict(camera_model='SIMPLE_RADIAL', threads=8, loop_keyframes=60),
+    vggt=dict(camera_model='SIMPLE_RADIAL', threads=8, loop_keyframes=60, ba_iterations=[100, 100, 100]),
     colmap=dict(camera_model='OPENCV', threads=4, loop_keyframes=0),
 )
 # Arrays of the prepared inputs with one row per frame (recon.pipeline.prepare).
@@ -28,6 +28,7 @@ SETTINGS = dict(
     peak_threshold=0.0,
     min_model_size=10,
     min_registration_rate=0.99,
+    gpu=False,
 )
 
 
@@ -124,11 +125,17 @@ def intrinsics(camera):
 def match_features(manifest, out, options):
     """SIFT features of the prepared frames, sequential matches and the loop-pair subset.
 
-    Returns (database, image folder, image names in manifest order, loop report entries).
+    Returns (database, image folder, image names in manifest order, loop report entries; `matching_seconds`
+    holds the wall time of extraction, sequential matching and loop matching).
     """
+    import time
+
     import pycolmap as pc
 
-    threads = options['threads']
+    threads, gpu = options['threads'], bool(options['gpu'])
+    if gpu and not pc.has_cuda:
+        raise RuntimeError('sfm.gpu needs a CUDA build of pycolmap (the pycolmap-cuda12 package)')
+    device = pc.Device.cuda if gpu else pc.Device.cpu
     images = out / 'images'
     images.mkdir()
     names = []
@@ -143,23 +150,26 @@ def match_features(manifest, out, options):
     sift = pc.SiftExtractionOptions(max_num_features=options['max_features'])
     if options['peak_threshold']:
         sift.peak_threshold = options['peak_threshold']
+    seconds, start = {}, time.perf_counter()
     pc.extract_features(
         database,
         images,
         image_names=names,
         camera_mode=pc.CameraMode.SINGLE,
         reader_options=reader,
-        extraction_options=pc.FeatureExtractionOptions(num_threads=threads, use_gpu=False, sift=sift),
-        device=pc.Device.cpu,
+        extraction_options=pc.FeatureExtractionOptions(num_threads=threads, use_gpu=gpu, sift=sift),
+        device=device,
     )
+    seconds['extraction'], start = time.perf_counter() - start, time.perf_counter()
     pc.match_sequential(
         database,
-        matching_options=pc.FeatureMatchingOptions(num_threads=threads, use_gpu=False),
+        matching_options=pc.FeatureMatchingOptions(num_threads=threads, use_gpu=gpu),
         pairing_options=pc.SequentialPairingOptions(
             overlap=options['overlap'], quadratic_overlap=True, loop_detection=False, num_threads=threads
         ),
-        device=pc.Device.cpu,
+        device=device,
     )
+    seconds['sequential_matching'], start = time.perf_counter() - start, time.perf_counter()
     loops = dict(loop_pairs=0, loop_warning=None)
     if options['loop_keyframes'] > 0:
         pairs, stride = loop_pairs(
@@ -173,13 +183,15 @@ def match_features(manifest, out, options):
         try:
             pc.match_image_pairs(
                 database,
-                matching_options=pc.FeatureMatchingOptions(num_threads=threads, use_gpu=False),
+                matching_options=pc.FeatureMatchingOptions(num_threads=threads, use_gpu=gpu),
                 pairing_options=pc.ImportedPairingOptions(match_list_path=str(listing)),
-                device=pc.Device.cpu,
+                device=device,
             )
             loops.update(loop_pairs=len(pairs), loop_stride=stride)
         except Exception as error:  # loop closure is an improvement, not a precondition
             loops['loop_warning'] = f'{type(error).__name__}: {error}'
+    seconds['loop_matching'] = time.perf_counter() - start
+    loops['matching_seconds'] = {k: round(v, 1) for k, v in seconds.items()}
     return database, images, names, loops
 
 

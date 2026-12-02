@@ -101,7 +101,7 @@ const three = pathToFileURL(root + '/viewer/vendor/three/build/three.module.js')
 const source = fs.readFileSync(root + '/viewer/src/scene-contract.js', 'utf8').replace("'three'", JSON.stringify(three));
 const {loadSceneContract} = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
 const scene = {preferred_model:{full_sh:true,path:'model.ply'},
- capture_corridor:{training_frame_ids:[0],frame_ids:[0],centers:[[10,20,30]],
+ capture_corridor:{training_frame_ids:[0],frame_ids:[0],centers:[[0.5,1,1.5]],
  rotations_c2w:[[[1,0,0],[0,1,0],[0,0,1]]]}, capture_cameras:[{frame_id:0}],
  bounds:{min:[0,0,0],max:[1,2,3]}};
 globalThis.fetch = async () => ({ok:true,json:async()=>scene});
@@ -117,7 +117,13 @@ scene.cloud = 'cloud.ply';
 assert.equal((await loadSceneContract('/scene.json')).pointUrl, 'http://localhost/cloud.ply');
 scene.world_up = [0,1,0];
 assert.deepEqual(await bounds('?margin=0'), {min:[0,0,0],max:[1,2,3]});
-delete scene.bounds; delete scene.world_up;
+delete scene.world_up;
+scene.capture_corridor.centers = [[10,20,30]];  // the opening camera beyond the cloud: kept inside, 0.5 around it
+assert.deepEqual(await bounds(''), {min:[-1.5,-1.5,-20.5],max:[10.5,30.5,1.5]});
+scene.initial_view = {position:[0.5,1,1.5], target:[0.5,2,1.5]};  // an opening inside: the far camera does not widen
+assert.deepEqual(await bounds(''), {min:[-1.5,-1.5,-3.5],max:[2.5,4.5,1.5]});
+delete scene.initial_view;
+delete scene.bounds;
 assert.deepEqual(await bounds('?margin=99'), {min:[9,29,-21],max:[11,31,-19]});
 '''
     subprocess.run(['node', '--input-type=module', '-', str(root)], input=script, text=True, check=True)

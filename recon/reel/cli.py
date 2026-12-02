@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Register only the six supported reel commands."""
+"""Register only the seven supported reel commands."""
 
 import json
 from pathlib import Path
@@ -19,6 +19,10 @@ def register(commands):
     s.add_argument('out', type=Path)
     s.add_argument('--step', type=int, default=6)
     s.add_argument('--min-score', type=float, default=0.9)
+    s = sub.add_parser('offpath', help='Coverage of standard departures from the capture path')
+    s.add_argument('scene', type=Path)
+    s.add_argument('out', type=Path)
+    s.add_argument('--step', type=int)
     s = sub.add_parser('growth')
     s.add_argument('scene', type=Path)
     s.add_argument('out', type=Path)

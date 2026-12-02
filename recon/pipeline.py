@@ -5,6 +5,7 @@ from pathlib import Path
 import ast
 import hashlib
 import json
+import time
 import numpy as np
 from .io.common import load_json, load_manifest, stage_file, stage_manifest, dump, digest, image_loader
 from .geometry.transforms import resize_K, normalization, robust_normalization
@@ -268,6 +269,8 @@ def pose(cfg, out, root):
             dump(out / 'selection.json', selection)
             dump(out / 'subsets.json', subsets)
     height, speed = (settings.get('metric', {}).get(key) for key in ('camera_height_m', 'speed_mps'))
+    if 'up_from' in settings.get('metric', {}) and report['units'] != 'arbitrary':
+        raise ValueError('pose.metric.up_from sets the up direction of poses without a unit; these poses are in metres')
     if report['units'] == 'arbitrary' and (height is not None or speed is not None):
         from .poses.metric import camera_height_scale, speed_scale
 
@@ -275,8 +278,15 @@ def pose(cfg, out, root):
             scale, diagnostic = camera_height_scale(data['c2w'], data['points'], height)
         else:
             scale, diagnostic = speed_scale(data['c2w'], data['timestamp_ns'], speed)
+            if settings.get('metric', {}).get('up_from', 'walk') == 'images':
+                from .poses.gravity import replace_walk_up
+
+                frames = load_json(out / 'manifest.json' if (out / 'manifest.json').exists() else root / 'prepare/manifest.json')
+                path = {int(r['frame_id']): r['path'] for r in frames['frames']}
+                diagnostic = replace_walk_up(diagnostic, data['c2w'], data['K'], [path[int(f)] for f in data['frame_ids']])
         data['c2w'][:, :3, 3] *= scale
-        data['points'] *= scale
+        if 'points' in data:  # external poses come without a sparse cloud
+            data['points'] *= scale
         report.update(units='meters', scale_assumption=diagnostic)
     if refine == 'ba':
         refinement = out / 'refine'
@@ -519,6 +529,42 @@ def export(cfg, out, root):
     )
 
 
+def timings(path):
+    """Wall seconds a run recorded: per stage (complete.json `seconds`) and, for the `vggt` pose stage, per step and
+    per BA round (pose/report.json). `path` is a run folder or an output folder (then its latest.json run).
+    Runs made before 2026-12-02 have none of these."""
+    root = Path(path)
+    if (root / 'latest.json').is_file():
+        latest = load_json(root / 'latest.json')
+        root = root / latest['fingerprint'] if (root / latest['fingerprint']).is_dir() else Path(latest['root'])  # copied outputs
+    out = dict(run=str(root), stages={})
+    for stage in STAGES:
+        if (root / stage / 'complete.json').is_file():
+            out['stages'][stage] = load_json(root / stage / 'complete.json').get('seconds')
+    if (root / 'pose/report.json').is_file():
+        report = load_json(root / 'pose/report.json')
+        for key, name in (('seconds', 'pose_steps'), ('matching_seconds', 'matching'), ('threads', 'threads')):
+            if report.get(key) is not None:
+                out[name] = report[key]
+        rounds = [
+            dict(threshold_px=r['threshold_px'], triangulation=r.get('triangulation_seconds'), adjustment=r.get('adjustment_seconds'), solver=r.get('solver'))
+            for r in report.get('rounds', [])
+            if 'adjustment_seconds' in r
+        ]
+        if rounds:
+            out['ba_rounds'] = rounds
+        guard = report.get('focal_guard') or {}
+        if guard.get('round_seconds'):
+            out['focal_guard'] = dict(
+                used='fixed_focal' if guard.get('focal_fixed') else 'self_calibrated',
+                round_seconds=guard['round_seconds'],  # [triangulation, solver] per round, both attempts
+                discarded_solver=[r.get('solver') for r in guard.get('discarded_rounds') or []],
+            )
+    if (root / 'train/train_stats.json').is_file():
+        out['training_loop_seconds'] = load_json(root / 'train/train_stats.json').get('train_seconds')  # across resumptions
+    return out
+
+
 def run(cfg, through='export', only=None):
     from .config import validate
 
@@ -556,9 +602,12 @@ def run(cfg, through='export', only=None):
             raise RuntimeError(f'Incomplete stage {stage} at {out}; inspect it and choose a fresh output directory')
         out.mkdir(exist_ok=True)
         print(f'{stage}: {"resuming from its checkpoint" if resume else "running"}', flush=True)
+        start = time.perf_counter()
         functions[stage](cfg, out, root)
+        seconds = round(time.perf_counter() - start, 1)
         outputs = {str(p.relative_to(out)): digest(p) for p in sorted(out.rglob('*')) if p.is_file()}
-        dump(marker, dict(fingerprint=key, outputs=outputs))
+        dump(marker, dict(fingerprint=key, outputs=outputs, seconds=seconds))
+        print(f'{stage}: done in {seconds:.0f} s', flush=True)
         if stage == through or only:
             break
     return root

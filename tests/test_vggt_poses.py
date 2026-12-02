@@ -367,6 +367,20 @@ def test_a_camera_that_turns_keeps_its_self_calibrated_focal_length(tmp_path):
     assert np.median(points[:, 2]) == pytest.approx(np.median(P[:, 2]), rel=0.05)
 
 
+def test_each_ba_round_stops_at_its_own_iteration_limit(tmp_path):
+    """sfm.ba_iterations reaches the solver per round; each round records its time and the solver's one-line report."""
+    import re
+
+    start, names, _ = translating_cameras(tmp_path, turn_deg=30)
+    start[:, :3, 3] += np.random.default_rng(3).normal(0, 0.05, (6, 3))  # far enough off that one step cannot finish
+    _, _, _, rounds, _, _, _ = vggt.refine(
+        start, names, tmp_path / 'db', tmp_path / 'images', tmp_path / 'work', 0.02, 105.0, threads=1, iterations=(100, 1, 1)
+    )
+    used = [int(re.search(r'Iterations: (\d+)', r['solver']).group(1)) for r in rounds]
+    assert used[0] > 2 and used[1] <= 2 and used[2] <= 2  # Ceres counts the start as an iteration
+    assert all(r['adjustment_seconds'] >= 0 and r['triangulation_seconds'] >= 0 for r in rounds)
+
+
 def test_a_window_file_of_other_frames_is_refused(tmp_path):
     (tmp_path / 'K000').mkdir()
     (tmp_path / 'windows.json').write_text(json.dumps(dict(windows=[dict(id='K000', idx=[10, 20], new=[10, 20])])))
@@ -515,3 +529,34 @@ def test_configuration_of_the_provider_and_its_scale():
             validate(dict(base, pose=dict(provider='vggt', metric=metric)))
     with pytest.raises(ValueError, match='external, colmap or vggt'):
         validate(dict(base, pose=dict(provider='orb')))
+
+
+def test_weakly_observed_frames_follow_their_neighbours_not_their_own_ba_pose():
+    loops = trajectory(12)
+    change = np.eye(4)  # what BA did to every well-observed frame, in the camera frame
+    change[:3, :3] = Rotation.from_euler('z', 1.0, degrees=True).as_matrix()
+    change[:3, 3] = [0.0, 0.01, 0.0]
+    ba = loops @ change
+    wrong = np.eye(4)
+    wrong[:3, :3] = Rotation.from_euler('x', 30.0, degrees=True).as_matrix()
+    ba[5] = loops[5] @ wrong  # 3 points: BA turned it far
+    ba[0] = loops[0] @ wrong  # at the start, one neighbour side only
+    observations = np.full(12, 200)
+    observations[[0, 5]] = [0, 3]
+    poses, weak = vggt.keep_weak_frames(ba, loops, observations)
+    assert weak.tolist() == [0, 5]
+    for i in (0, 5):
+        np.testing.assert_allclose(poses[i], loops[i] @ change, atol=1e-9)
+    keep = np.setdiff1d(np.arange(12), [0, 5])
+    np.testing.assert_array_equal(poses[keep], ba[keep])
+    # Different changes on either side: the weak frame halfway between gets half of each.
+    other = change.copy()
+    other[:3, :3] = Rotation.from_euler('z', 3.0, degrees=True).as_matrix()
+    ba[6:] = loops[6:] @ other
+    poses, _ = vggt.keep_weak_frames(ba, loops, observations)
+    middle = np.linalg.inv(loops[5]) @ poses[5]
+    assert Rotation.from_matrix(middle[:3, :3]).magnitude() == pytest.approx(np.radians(2.0), abs=1e-9)
+    # Nothing well observed: every frame keeps its loop-closure pose, and all are listed.
+    poses, weak = vggt.keep_weak_frames(ba, loops, np.full(12, 5))
+    assert weak.tolist() == list(range(12))
+    np.testing.assert_array_equal(poses, loops)

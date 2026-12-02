@@ -16,6 +16,8 @@ loops    For frame pairs with verified feature matches the matched keypoints are
 refine   Triangulation from the tracked poses and bundle adjustment with loose position priors, three rounds
          (16, 8, 4 px): the rounds of the landing BA, but rotations are free, the prior is a fraction of the
          path, and the shared SIMPLE_RADIAL camera is self-calibrated from VGGT's focal length and no distortion.
+         A frame seen by fewer than WEAK_OBSERVATIONS points keeps its loop-closure pose instead, moved by the
+         change BA made to the well-observed frames on either side of it.
 
 No structure-from-motion solve is involved, so there is no registration step that can fail: every frame keeps
 a pose, and the scale is one for the whole sequence (arbitrary until `pose.metric` sets it).
@@ -26,6 +28,7 @@ the trajectory into pieces of different scale (speed jumps of 50-2000x) where th
 import json
 import shutil
 import sqlite3
+import time
 from pathlib import Path
 
 import numpy as np
@@ -45,6 +48,10 @@ PRIOR_FRACTION = 0.003  # position prior of the BA as a fraction of the path len
 # (synthetic: 1.05 times when the camera only translates, 5-10 times when it turns and the depth model is 20% off).
 FOCAL_TOLERANCE = 0.15
 FOCAL_FIT_RATIO, FOCAL_FIT_SLACK_PX = 1.2, 0.02
+# A frame whose BA pose rests on fewer triangulated points than this keeps its loop-closure pose (keep_weak_frames).
+# 2026-11-28, an office video joined from two clips: a tenth of its frames had fewer than 10 points, and a test frame
+# with 5 rendered at 8.9 dB against 28.6 dB on average for the other test frames.
+WEAK_OBSERVATIONS = 20
 
 
 def mean_rotation(rotations):
@@ -381,7 +388,7 @@ def start_camera(camera, focal):
     return params
 
 
-def refine(c2w, names, database, images, out, sigma, focal, threads=4):
+def refine(c2w, names, database, images, out, sigma, focal, threads=4, iterations=(100, 100, 100), gpu=False):
     """Feature BA from the tracked poses with a self-calibrated shared camera, on `threads` threads.
 
     Three rounds of triangulation (16, 8, 4 px) and a BA with a position prior of `sigma` on every camera centre,
@@ -418,8 +425,10 @@ def refine(c2w, names, database, images, out, sigma, focal, threads=4):
         options_ba = ba_options()
         options_ba.refine_focal_length, options_ba.refine_extra_params = free_focal, True
         options_ba.ceres.solver_options.num_threads = threads
+        options_ba.ceres.use_gpu = gpu
         rounds = []
         for iteration, threshold in enumerate((16.0, 8.0, 4.0), 1):
+            options_ba.ceres.solver_options.max_num_iterations = int(iterations[iteration - 1])
             options = pipeline_options()
             options.num_threads = options.mapper.num_threads = threads
             tri = options.triangulation
@@ -429,12 +438,16 @@ def refine(c2w, names, database, images, out, sigma, focal, threads=4):
             options.mapper.filter_max_reproj_error = threshold
             work = out / f'{label}{iteration}'
             work.mkdir()
+            start = time.perf_counter()
             rec = pc.triangulate_points(rec, database, images, work, clear_points=False, options=options, refine_intrinsics=False)
+            triangulation = time.perf_counter() - start
             config = pc.BundleAdjustmentConfig()
             for image_id in rec.reg_image_ids():
                 config.add_image(image_id)
             adjuster = pc.create_pose_prior_bundle_adjuster(options_ba, pc.PosePriorBundleAdjustmentOptions(), config, priors, rec)
+            start = time.perf_counter()
             summary = adjuster.solve()
+            adjustment = time.perf_counter() - start
             del adjuster
             if not summary.is_solution_usable():
                 raise RuntimeError(f'Bundle adjustment returned an unusable solution in round {iteration}')
@@ -449,6 +462,9 @@ def refine(c2w, names, database, images, out, sigma, focal, threads=4):
                     filtered_observations=int(filtered),
                     reprojection_mean_px=rec.compute_mean_reprojection_error(),
                     camera_params=np.array(camera.params).tolist(),
+                    triangulation_seconds=round(triangulation, 1),
+                    adjustment_seconds=round(adjustment, 1),
+                    solver=summary.brief_report(),
                 )
             )
             print(json.dumps(rounds[-1]), flush=True)
@@ -465,6 +481,11 @@ def refine(c2w, names, database, images, out, sigma, focal, threads=4):
         free_error, fixed_error = rounds[-1]['reprojection_mean_px'], fixed_rounds[-1]['reprojection_mean_px']
         undetermined = fixed_error <= FOCAL_FIT_RATIO * free_error + FOCAL_FIT_SLACK_PX
         guard = dict(
+            round_seconds=dict(
+                self_calibrated=[[r['triangulation_seconds'], r['adjustment_seconds']] for r in rounds],
+                fixed_focal=[[r['triangulation_seconds'], r['adjustment_seconds']] for r in fixed_rounds],
+            ),
+            discarded_rounds=None,  # set below: the attempt that was not used, with its solver reports
             self_calibrated_focal_px=fitted,
             self_calibrated_focal_over_vggt=fitted / focal,
             self_calibrated_reprojection_mean_px=free_error,
@@ -478,6 +499,7 @@ def refine(c2w, names, database, images, out, sigma, focal, threads=4):
             ),
         )
         print(json.dumps(dict(focal_guard=guard)), flush=True)
+        guard['discarded_rounds'] = rounds if undetermined else fixed_rounds
         if undetermined:
             rec, rounds = fixed_rec, fixed_rounds
     rec.extract_colors_for_all_images(str(images))
@@ -489,6 +511,37 @@ def refine(c2w, names, database, images, out, sigma, focal, threads=4):
     points = np.array([p.xyz for p in rec.points3D.values()], np.float32).reshape(-1, 3)
     colors = (np.array([p.color for p in rec.points3D.values()], float).reshape(-1, 3) / 255).astype(np.float32)
     return poses, observations, next(iter(rec.cameras.values())), rounds, points, colors, guard
+
+
+def keep_weak_frames(ba, loops, observations, minimum=WEAK_OBSERVATIONS):
+    """BA poses, except for frames seen by fewer than `minimum` triangulated points.
+
+    Such a frame takes its loop-closure pose with the change BA made to the nearest well-observed frames before and
+    after it in the sequence, in the camera frame and interpolated by sequence position (one side only at the
+    ends). Its own BA pose rests on a handful of points and can turn far; the loop-closure poses are locally
+    consistent, so the frame stays where its neighbours put it. Without any well-observed frame every frame keeps
+    its loop-closure pose. Returns (poses, indices of the replaced frames).
+    """
+    from scipy.spatial.transform import Rotation
+
+    weak = np.flatnonzero(observations < minimum)
+    strong = np.flatnonzero(observations >= minimum)
+    if not len(weak):
+        return ba, weak
+    if not len(strong):
+        return loops.copy(), weak
+    change = np.linalg.inv(loops[strong]) @ ba[strong]  # camera frame: ba = loops @ change
+    poses = ba.copy()
+    for i in weak:
+        k = np.searchsorted(strong, i)
+        a, b = max(k - 1, 0), min(k, len(strong) - 1)
+        f = 0.0 if a == b else (i - strong[a]) / (strong[b] - strong[a])
+        ra, rb = Rotation.from_matrix(change[a, :3, :3]), Rotation.from_matrix(change[b, :3, :3])
+        step = np.eye(4)
+        step[:3, :3] = (ra * Rotation.from_rotvec(f * (ra.inv() * rb).as_rotvec())).as_matrix()
+        step[:3, 3] = (1 - f) * change[a, :3, 3] + f * change[b, :3, 3]
+        poses[i] = loops[i] @ step
+    return poses, weak
 
 
 def reconstruct(data, manifest, out, settings, depth_settings):
@@ -510,30 +563,40 @@ def reconstruct(data, manifest, out, settings, depth_settings):
     width, height = manifest['resolution']
     windows = out / 'windows'
     windows.mkdir()
+    seconds, start = {}, time.perf_counter()
     infer_windows(manifest, depth_settings, windows)
     import torch
 
     torch.cuda.empty_cache()
+    seconds['depth_windows'], start = time.perf_counter() - start, time.perf_counter()
     database, images, names, loops = match_features(manifest, out, options)
+    seconds['features_and_matching'], start = time.perf_counter() - start, time.perf_counter()
     order = {name: int(frame) for name, frame in zip(names, ids)}
     tracked_ids, tracked, chained, info, focal = track(windows, database, order.get, width, height)
+    seconds['chain_and_loops'], start = time.perf_counter() - start, time.perf_counter()
     if not np.array_equal(tracked_ids, ids):
         raise ValueError('Depth windows do not cover the prepared frames exactly once')
     path = float(np.linalg.norm(np.diff(tracked[:, :3, 3], axis=0), axis=1).sum())
     work = out / 'refine.db'
     shutil.copy(database, work)
-    c2w, observations, camera, rounds, points, colors, focal_guard = refine(
-        tracked, names, work, images, out, PRIOR_FRACTION * path, focal, options['threads']
+    adjusted, observations, camera, rounds, points, colors, focal_guard = refine(
+        tracked, names, work, images, out, PRIOR_FRACTION * path, focal, options['threads'], options['ba_iterations'], bool(options['gpu'])
     )
+    seconds['refine'] = time.perf_counter() - start
     work.unlink()
     shutil.rmtree(windows)  # the depth stage infers again on the undistorted frames
+    c2w, weak = keep_weak_frames(adjusted, tracked, observations)
     K, distortion = intrinsics(camera)
-    turned = np.degrees(np.arccos(np.clip((np.einsum('nij,nij->n', c2w[:, :3, :3], tracked[:, :3, :3]) - 1) / 2, -1, 1)))
+    turned = np.degrees(np.arccos(np.clip((np.einsum('nij,nij->n', adjusted[:, :3, :3], tracked[:, :3, :3]) - 1) / 2, -1, 1)))
+    start = time.perf_counter()
     new_K = undistort(manifest, names, images, K, distortion, (width, height), out)
-    np.savez(out / 'track.npz', frame_ids=ids, c2w_chain=chained, c2w_loops=tracked, observations=observations)
+    seconds['undistort'] = time.perf_counter() - start
+    np.savez(out / 'track.npz', frame_ids=ids, c2w_chain=chained, c2w_loops=tracked, c2w_ba=adjusted, observations=observations)
     report = dict(
         provider='vggt',
         units='arbitrary',
+        seconds={k: round(v, 1) for k, v in seconds.items()},
+        threads=options['threads'],
         input_frames=len(ids),
         registered=len(ids),
         registration_rate=1.0,
@@ -546,13 +609,18 @@ def reconstruct(data, manifest, out, settings, depth_settings):
         focal_over_vggt=float(K[0, 0] / focal),
         focal_guard=focal_guard,
         ba_rotation_change_deg_p50_p90_max=[*np.percentile(turned, [50, 90]).tolist(), float(turned.max())],
-        ba_position_change_over_sigma_p50_p90=(np.percentile(np.linalg.norm(c2w[:, :3, 3] - tracked[:, :3, 3], axis=1), [50, 90]) / (PRIOR_FRACTION * path)).tolist(),
+        ba_position_change_over_sigma_p50_p90=(np.percentile(np.linalg.norm(adjusted[:, :3, 3] - tracked[:, :3, 3], axis=1), [50, 90]) / (PRIOR_FRACTION * path)).tolist(),
         path_length=path,
         position_prior_sigma=PRIOR_FRACTION * path,
         rounds=rounds,
         mean_reprojection_error=rounds[-1]['reprojection_mean_px'],
         points=len(points),
         frames_without_observations=data['frame_ids'][observations == 0].tolist(),
+        weak_frames=dict(
+            minimum_observations=WEAK_OBSERVATIONS,
+            frame_ids=data['frame_ids'][weak].tolist(),
+            ba_rotation_change_deg_max=float(turned[weak].max()) if len(weak) else 0.0,
+        ),
         observations_p10_p50=np.percentile(observations, [10, 50]).tolist(),
         original_K=K.tolist(),
         distortion=distortion.tolist(),

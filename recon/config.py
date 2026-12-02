@@ -49,6 +49,8 @@ KEYS = _keys(
         'min_model_size',
         'min_registration_rate',
         'threads',
+        'gpu',
+        'ba_iterations',
     ),
     pose=_keys(
         'provider',
@@ -60,7 +62,7 @@ KEYS = _keys(
         'xfeat_weights',
         'batch_size',
         'ransac_threads',
-        metric=_keys('camera_height_m', 'speed_mps'),
+        metric=_keys('camera_height_m', 'speed_mps', 'up_from'),
     ),
     keyframes=_keys('enabled', 'translation_m', 'rotation_deg', 'max_gap_s', 'trim_static'),
     split=_keys('mode', 'exclude_blur'),
@@ -135,6 +137,12 @@ def validate(cfg):
         pose.get('provider', 'external') != 'external' or pose['units'] not in ('meters', 'arbitrary')
     ):
         errors.append('pose.units is meters or arbitrary and only applies to external poses')
+    sfm = cfg.get('sfm', {})
+    if not isinstance(sfm.get('gpu', False), bool):
+        errors.append('sfm.gpu must be true or false')
+    rounds = sfm.get('ba_iterations', [100, 100, 100])
+    if not (isinstance(rounds, list) and len(rounds) == 3 and all(isinstance(n, int) and not isinstance(n, bool) and n > 0 for n in rounds)):
+        errors.append('sfm.ba_iterations must be three positive whole numbers (one per BA round)')
     rate = cfg.get('sfm', {}).get('min_registration_rate', 0.99)
     if isinstance(rate, bool) or not isinstance(rate, (float, int)) or not 0 < rate <= 1:
         errors.append('sfm.min_registration_rate must be in (0, 1]')
@@ -156,6 +164,15 @@ def validate(cfg):
     height = pose.get('metric', {}).get('camera_height_m')
     if height is not None and (not isinstance(height, (float, int)) or height <= 0):
         errors.append('pose.metric.camera_height_m must be positive')
+    if 'up_from' in pose.get('metric', {}):
+        up_from = pose['metric']['up_from']
+        if up_from not in ('walk', 'images'):
+            errors.append('pose.metric.up_from must be walk or images')
+        elif speed is None:
+            errors.append('pose.metric.up_from goes with speed_mps (camera_height_m takes up from the floor plane)')
+        elif (provider == 'external' or cfg.get('delivery')) and pose.get('units', 'meters') != 'arbitrary':
+            # Poses in metres keep their own up; a provider only known after preparation is checked in the pose stage.
+            errors.append('pose.metric.up_from sets the up direction of poses without a unit; these are in metres')
     # Without a provider the pose stage takes poses from the input when it has them (manifest c2w, a delivery);
     # only a video certainly has none. pipeline.pose repeats the check once it knows.
     unitless = pose.get('provider') in ('colmap', 'vggt') or (provider == 'external' and pose.get('units') == 'arbitrary')

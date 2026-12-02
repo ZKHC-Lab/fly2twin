@@ -14,7 +14,7 @@ BASE = dict(manifest='frames.json', output='out')
         (dict(fusion=dict(revist=True)), r'unknown key fusion\.revist \(fusion allows max_points, init_max_points, revisit\)'),
         (
             dict(pose=dict(metric=dict(height_m=1.4))),
-            r'unknown key pose\.metric\.height_m \(pose\.metric allows camera_height_m, speed_mps\)',
+            r'unknown key pose\.metric\.height_m \(pose\.metric allows camera_height_m, speed_mps, up_from\)',
         ),
         (dict(fusion=True), r'fusion must be a mapping'),
     ],
@@ -40,3 +40,18 @@ def test_presets_pass(path):
     cfg = yaml.safe_load(path.read_text())
     # drone_with_poses.yaml is merged with a scene's paths; it names no input or output itself.
     validate(dict(BASE, **cfg) if not cfg.get('video') else cfg)
+
+
+@pytest.mark.parametrize(
+    'sfm, message',
+    [
+        (dict(gpu='yes'), 'sfm.gpu must be true or false'),
+        (dict(ba_iterations=[100, 25]), 'sfm.ba_iterations must be three'),
+        (dict(ba_iterations=[100, 0, 25]), 'sfm.ba_iterations must be three'),
+        (dict(ba_iterations=[100, True, 25]), 'sfm.ba_iterations must be three'),
+    ],
+)
+def test_sfm_speed_settings_boundary(sfm, message):
+    with pytest.raises(ValueError, match=message):
+        validate(dict(manifest='m.json', output='out', sfm=sfm, pose=dict(provider='vggt', metric=dict(speed_mps=1.0))))
+    validate(dict(manifest='m.json', output='out', sfm=dict(gpu=False, ba_iterations=[100, 25, 25]), pose=dict(provider='vggt', metric=dict(speed_mps=1.0))))

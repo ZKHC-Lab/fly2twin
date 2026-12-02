@@ -12,11 +12,12 @@
 
 JSON 中的路径相对于该 JSON 文件；Python 传入字典时相对于当前目录。命令行独立的 SCENE、OUT 路径相对于当前目录。
 
-## 六条公开接口
+## 七条公开接口
 
 ```bash
 recon reel shot shots.json frames/ --preview --only shelf aisle
 recon reel search export/ templates.json candidates.json --step 30 --min-score 0.9
+recon reel offpath export/ offpath.json
 recon reel growth export/ growth/ --stable --start-frac .55 --grow-s 6 --dissolve-s 2.4 --height 9 --back 11 --trail-smooth 12 --trail-gain .55 --grade '{"exposure":1.3}'
 recon reel card title title.png --text '照片级三维场景'
 recon reel cut storyboard.json reel.mp4
@@ -29,6 +30,7 @@ Python 同名函数从 `recon.reel` 导入：
 | --- | --- |
 | `shot(spec, out, *, preview=False, only=None)` | spec 可为文件路径或字典；返回按镜头名索引的 audit 字典 |
 | `search(scene, templates, out, *, step=6, min_score=.9)` | templates 为 JSON 路径或列表；返回各模板候选，写 JSON 和同名 JPG |
+| `offpath(scene, out, *, step=None)` | 偏离路线评测（见下节）；返回各偏离方式的统计，写 JSON 和同名联系表 |
 | `growth(scene, out, *, start_frac=0, grow_s=5.3, dissolve_s=2.8, height=4.5, back=6.5, orbit_deg=40, trail_smooth=0, stable=False, point_size=.012, grade=None, background=(.055,.067,.086), trail_gain=1, width=1920, fps=30, frames=None)` | 返回并写 `timeline.json`；frames 可选稀疏原时间线帧号 |
 | `card(kind, out, **options)` | 写 1920×1080 RGBA PNG，返回输出路径 |
 | `cut(storyboard, out)` | storyboard 为路径或字典；返回实际时间线，并写同名 JSON |
@@ -99,6 +101,22 @@ Python 同名函数从 `recon.reel` 导入：
 保留迁移参照的深度数值口径：gsplat `RGB+ED` 返回深度再除 alpha。该历史口径在半透明边缘并非严格几何深度，本次未重标定。为使归一化模型与米制导出的裁面一致，低分辨率渲染近裁面为 `.01 × meters_per_unit`，前向可见门槛为 `.02 × meters_per_unit`；比例取导出 `world_from_normalized`，缺失时按 1。模型、相机和路径仍全部在世界系，不读元数据内的 checkpoint 路径。
 
 shot 正式每 10 帧审一次，预览每 9 个原帧审一次；不是逐帧质量保证。search 模板文件为模板对象数组（含 name/type，不带 hero）。每 step 个训练相机尝试一次，以 30 fps 路径每 10 帧审核。运动门槛为 .85 m/s、20°/s、俯仰 ±25°。任何采样 C 档即淘汰，分数 `(A+.5B)/(A+B+C)` 达到 min-score 才保留，降序返回全部候选。联系表为每模板排名前 6 个机位的起点、中点、终点。search 没有合格项时仍写空候选 JSON，不伪造缩略图。
+
+## 偏离路线评测
+
+`offpath` 回答“离开拍摄路线多远还能看”。从训练相机里均匀取起点（缺省取训练相机数和 40 中较小的那个数，均匀分布；`--step` 改为每隔几个取一个），每个起点做五种标准偏离，路径和审核同 search（30 fps、每 10 帧审一次、同样的运动门槛），审核和缩略图都用起点相机自己的内参：
+
+| 名称 | 模板 | 含义 |
+| --- | --- | --- |
+| side | truck，length 1 | 在起点两侧各 0.5 m 之间横移，水平看向起点相机的朝向 |
+| back | push，back 1，forward 0 | 从起点后方 1 m 推进到起点 |
+| up | crane，forward 0，rise .5，drop .1 | 升高 0.5 m，俯视到约 21°（门槛 25°） |
+| turn | pan，±30° | 原地左右转 30° |
+| orbit | arc，±30° | 绕前方 2 m 处左右各 30° |
+
+每种偏离统计：尝试的起点数、被拒的数目（逐起点记录原因 `rejected`：超出运动门槛，或起点相机直上直下、没有水平朝向）、所有审核帧中 A/B/C 档的比例，以及审核帧里没有 C 档的起点比例（`without_C`；只审每 10 帧，不保证中间帧）。输出路径要以 .json 结尾，联系表写在旁边。联系表是每种偏离得分最低和最高各三个起点的路径中点。
+
+读数时注意：模板的视线是水平的（注视点在前方 2 m、低 .15 m），不沿用采集时的俯仰；分档要求“至少 10 个训练视角”，帧多的采集天然更容易过。所以它适合同一场景改进前后的对比，不适合拿不同场景比高低。
 
 ## 生长镜头
 

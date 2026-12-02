@@ -55,13 +55,18 @@ export async function loadSceneContract(url) {
     ? new THREE.Box3().setFromPoints([0,1,2,3,4,5,6,7].map(i => toViewer([0,1,2].map(j =>
         (i >> j) & 1 ? scene.bounds.max[j] : scene.bounds.min[j])))).expandByScalar(margin)
     : new THREE.Box3().setFromPoints(views.map(v => toViewer(v.position))).expandByScalar(1);
+  // The opening view stands in free space: keep 0.5 units around it inside the bounds, so it is not pushed when the
+  // cloud alone ends before it (other training cameras do not widen the bounds).
+  const initial = scene.initial_view ?? openView(views);
+  if (scene.bounds)
+    box.union(new THREE.Box3().setFromCenterAndSize(toViewer(initial.position), new THREE.Vector3(1, 1, 1)));
   return {id:scene.id ?? 'scene', name:scene.name || '重建场景', subtitle:scene.subtitle, type:'splat', up:'Z',
     ...(rotation ? {rotation} : {}),
     url:model, ...(scene.cloud ? {pointUrl:new URL(scene.cloud,absolute).href} : {}),
     highQualityUrl:scene.web_assets?.high ? new URL(scene.web_assets.high,absolute).href : model,
     mediumUrl:scene.web_assets?.medium ? new URL(scene.web_assets.medium,absolute).href : model,
     lowUrl:scene.web_assets?.low ? new URL(scene.web_assets.low,absolute).href : model,
-    initial:scene.initial_view ?? openView(views), speed:.3, gsStrict:true,
+    initial, speed:.3, gsStrict:true,
     corridorRadius:corridor.recommended_max_distance,
     angleLimitDeg:corridor.recommended_max_angle_deg,
     captureCalibration:first,

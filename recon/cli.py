@@ -22,12 +22,20 @@ def main():
     dist.add_argument('--cloud', required=True, type=Path)
     dist.add_argument('--reference', required=True, type=Path)
     dist.add_argument('--out', required=True, type=Path)
+    times = commands.add_parser('times', help='Recorded wall seconds of runs: stages, pose steps, BA rounds')
+    times.add_argument('runs', nargs='+', type=Path, help='run folder, or output folder (its latest.json run)')
     from .reel import cli as reel
     from .sim import cli as sim
 
     reel.register(commands)
     sim.register(commands)
     args = p.parse_args()
+    if args.command == 'times':
+        import json
+        from .pipeline import timings
+
+        print(json.dumps([timings(r) for r in args.runs], indent=1))
+        return
     if args.command in ('reel', 'sim'):
         try:
             (reel if args.command == 'reel' else sim).dispatch(args)

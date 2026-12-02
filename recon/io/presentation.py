@@ -83,6 +83,71 @@ def capture_corridor(data):
     )
 
 
+class UnreadableImage(ValueError):
+    """A frame that is missing or does not decode."""
+
+
+def image_detail(path, width=320, block=10, threshold=6.0):
+    """Share of the picture with something in it: blocks of `block` px of the image at `width` (grey, 0-255)
+    whose standard deviation exceeds `threshold`. A blank wall scores about 0.3, a room with furniture 0.5-0.8."""
+    import cv2
+
+    try:
+        grey = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    except cv2.error as error:  # e.g. beyond OpenCV's pixel limit
+        raise UnreadableImage(f'Cannot decode image: {path}: {error}') from error
+    if grey is None:
+        raise UnreadableImage(f'Cannot decode image: {path}')
+    grey = cv2.resize(grey, (width, max(block, round(grey.shape[0] * width / grey.shape[1]))), interpolation=cv2.INTER_AREA)
+    h, w = grey.shape[0] // block * block, grey.shape[1] // block * block
+    blocks = grey[:h, :w].astype(np.float32).reshape(h // block, block, w // block, block)
+    return float((blocks.std(axis=(1, 3)) > threshold).mean())
+
+
+def opening_view(frame_ids, c2w, detail=None, near=1.0, far=6.0, cone_deg=25.0):
+    """The opening view for scene.json's initial_view: the viewer's own rule, weighted by what the view shows.
+
+    Without initial_view the viewer opens on the training camera with the most other training cameras `near` to
+    `far` ahead within `cone_deg`, i.e. a view down the path the capture walked. On the pantry video that view
+    faced a white wall: the capture had walked towards it. Here that count is multiplied by `detail(i)`, the
+    share of training view i's picture with something in it (image_detail of its frame). On the six showcase
+    scenes of 2026-12-02 this kept or improved four picks, replaced the wall by the armchairs, and on the lounge
+    traded the sofa for the bar table (both furnished views). Views are tried in order of their count, which
+    bounds the product, so only the frames that could still win are read. Lengths in export units (metres), as
+    in the viewer. detail=None gives the viewer's pick. Returns {position, target, frame_id} in the export
+    world, target one unit along the camera's forward axis and the camera's orientation as the viewer's views carry
+    it (`quaternion`, x y z w, of the camera with y up and looking along -z), so the opening does not depend on where
+    the viewer clamps the position; None without cameras.
+    """
+    c2w = np.asarray(c2w, float)
+    if not len(c2w):
+        return None
+    centres, forward = c2w[:, :3, 3], c2w[:, :3, 2]
+    cosine = np.cos(np.radians(cone_deg))
+    count = np.zeros(len(c2w))
+    for i in range(len(c2w)):
+        d = centres - centres[i]
+        r = np.linalg.norm(d, axis=1)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            count[i] = ((r >= near) & (r <= far) & ((d @ forward[i]) / r > cosine)).sum()
+    pick = int(np.argmax(count))  # the viewer's pick: first of the largest
+    if detail is not None and count[pick] > 0:
+        best = -1.0
+        for i in np.argsort(-count, kind='stable'):
+            if count[i] <= best:  # count x detail cannot beat it
+                break
+            score = count[i] * detail(int(i))
+            if score > best:
+                best, pick = score, int(i)
+    gl = c2w[pick, :3, :3] * [1, -1, -1]  # optical (right, down, forward) to viewer (right, up, back) axes
+    return dict(
+        position=centres[pick].tolist(),
+        target=(centres[pick] + forward[pick]).tolist(),
+        quaternion=Rotation.from_matrix(gl).as_quat().tolist(),
+        frame_id=int(np.asarray(frame_ids)[pick]),
+    )
+
+
 def within_capture_corridor(scene, position, rotation_c2w):
     """Check both bounds against the SAME training camera in exported coordinates."""
     corridor = scene['capture_corridor']

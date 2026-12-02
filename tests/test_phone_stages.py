@@ -448,3 +448,23 @@ def test_speed_metric_scales_poses_and_points(tmp_path, monkeypatch):
     report = json.loads((out / 'report.json').read_text())
     assert report['units'] == 'meters' and report['provider'] == 'vggt'
     assert report['scale_assumption']['measured'] is False and report['scale_assumption']['assumed_median_speed_mps'] == 1.0
+
+
+def test_timings_reads_stage_seconds_and_pose_steps(tmp_path):
+    import json
+
+    from recon.pipeline import timings
+
+    run = tmp_path / 'out' / 'abc'
+    for stage, seconds in (('prepare', 12.5), ('pose', 300.0)):
+        (run / stage).mkdir(parents=True)
+        (run / stage / 'complete.json').write_text(json.dumps(dict(fingerprint='abc', outputs={}, seconds=seconds)))
+    (run / 'pose/report.json').write_text(json.dumps(dict(
+        seconds=dict(depth_windows=20.0, refine=200.0), matching_seconds=dict(extraction=9.0), threads=8,
+        rounds=[dict(round=1, threshold_px=16.0, triangulation_seconds=3.0, adjustment_seconds=60.0, solver='Iterations: 101')],
+    )))
+    (tmp_path / 'out/latest.json').write_text(json.dumps(dict(root='/elsewhere/out/abc', fingerprint='abc')))  # copied here
+    t = timings(tmp_path / 'out')
+    assert t['stages'] == dict(prepare=12.5, pose=300.0) and t['pose_steps']['refine'] == 200.0 and t['threads'] == 8
+    assert t['matching'] == dict(extraction=9.0) and t['ba_rounds'][0]['adjustment'] == 60.0
+    assert timings(run) == t

@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
+from pathlib import Path
+
 import numpy as np
 from .ply import write_ply, point_vertices
 from .common import dump
-from .presentation import PREVIEW_WARNING, camera_records, capture_corridor, require_full_sh_model
+from .presentation import PREVIEW_WARNING, UnreadableImage, camera_records, capture_corridor, image_detail, opening_view, require_full_sh_model
 
 
 def scene_up(root):
     """Source-world up direction: for image-only scenes the fitted floor normal (scale from an assumed camera
     height) or the direction the image x axes turn about (scale from an assumed speed), from pose/report.json
     scale_assumption; otherwise +Z."""
-    from pathlib import Path
     import json
 
     report = Path(root) / 'pose/report.json'
@@ -54,6 +55,14 @@ def export_scene(root, out, data, reference_drone=False, name=None, subtitle=Non
     if (sh_degree + 1) ** 2 != coefficient_count or checkpoint['config']['sh_degree'] != sh_degree:
         raise ValueError('Checkpoint SH coefficient count disagrees with declared degree')
     rest = splats['shN'].transpose(0, 2, 1).reshape(len(points), -1)
+    train = np.sort(np.asarray(data['train_indices']))  # capture order, as the viewer counts
+    ids = np.asarray(data['frame_ids'])[train]
+    path = {int(r['frame_id']): Path(r['path']) for r in data['manifest'].get('frames', [])}
+    readable = len(ids) and all(path.get(int(f), Path()).is_file() for f in ids)
+    try:
+        opening = opening_view(ids, data['c2w_m'][train], (lambda i: image_detail(path[int(ids[i])])) if readable else None)
+    except UnreadableImage:  # a frame that does not decode: the viewer's own rule
+        opening = opening_view(ids, data['c2w_m'][train])
     columns = {n: points[:, i] for i, n in enumerate(('x', 'y', 'z'))}
     columns.update({n: np.zeros(len(points)) for n in ('nx', 'ny', 'nz')})
     columns.update({f'f_dc_{i}': dc[:, i] for i in range(3)})
@@ -114,7 +123,7 @@ def export_scene(root, out, data, reference_drone=False, name=None, subtitle=Non
                 gravity_alignment=(
                     'Not inferred from images; Z-up is an input/display convention'
                     if z_up
-                    else 'Estimated from the images (pose/report.json scale_assumption: floor-plane normal or median image-up direction); viewers rotate world_up onto their vertical'
+                    else 'Estimated from the images (pose/report.json scale_assumption: floor-plane normal, gravity seen in the images, or the direction the image x axes turn about); viewers rotate world_up onto their vertical'
                 ),
                 basis_change='Transform positions, Gaussian orientations and cameras together with a proper rigid transform',
                 sh_basis='source world; inverse-rotate lookup directions for a viewer basis change, or rotate SH bands when baking',
@@ -125,6 +134,7 @@ def export_scene(root, out, data, reference_drone=False, name=None, subtitle=Non
             cameras='cameras.npz',
             capture_cameras=cameras,
             capture_corridor=corridor,
+            **({'initial_view': opening} if opening else {}),
             viewer_requirements=dict(
                 projection='Use capture_cameras K and resolution, including off-center principal point',
                 fov='Horizontal and vertical FOV must match the selected capture camera; never substitute a guessed FOV',

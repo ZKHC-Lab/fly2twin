@@ -274,7 +274,7 @@ function go(view, duration = 1.8, opening = false) {
   const end = constrain(transform(view.position)),
     q = view.quaternion
       ? rail.view(view).q
-      : quatAt(end, transform(view.target));
+      : quatAt(transform(view.position), transform(view.target)); // from the requested eye: clamping must not turn it
   if (opening && strictGS()) {
     position.copy(end);
     camera.position.copy(end);
@@ -565,17 +565,19 @@ function setCruise(u) {
     return;
   }
   if (!path) return;
-  const p = constrain(path.getPointAt(Math.min(u, 0.999999))),
-    ahead = constrain(path.getPointAt(Math.min(u + 0.025, 1)));
+  // Look from the path point itself: clamping the eye into the bounds must not turn the view.
+  const raw = path.getPointAt(Math.min(u, 0.999999)),
+    p = constrain(raw.clone()),
+    ahead = path.getPointAt(Math.min(u + 0.025, 1));
   position.copy(p);
   const target = config.cruiseTarget
     ? transform(config.cruiseTarget)
     : lookPath
       ? lookPath.getPoint(path.getUtoTmapping(Math.min(u, 0.999999)))
       : ahead;
-  if (target.distanceTo(p) < 0.02)
-    target.copy(p).add(camera.getWorldDirection(new THREE.Vector3()));
-  const q = quatAt(p, target);
+  if (target.distanceTo(raw) < 0.02)
+    target.copy(raw).add(camera.getWorldDirection(new THREE.Vector3()));
+  const q = quatAt(raw, target);
   camera.quaternion.slerp(q, 0.045);
   angles(camera.quaternion);
 }

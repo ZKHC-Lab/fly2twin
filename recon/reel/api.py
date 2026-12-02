@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The six supported reel operations. GPU imports are local to rendering operations."""
+"""The seven supported reel operations. GPU imports are local to rendering operations."""
 
 from pathlib import Path
 
@@ -144,6 +144,89 @@ def search(scene, templates, out, *, step=6, min_score=0.9):
     dump(out, result)
     contact(tiles, Path(out).with_suffix('.jpg'), columns=3)
     return result
+
+
+OFFPATH = (
+    dict(name='side', type='truck', length=1.0),  # 0.5 m to either side of the start camera, looking level along its heading
+    dict(name='back', type='push', back=1.0, forward=0.0),  # from 1 m behind the start camera forward to it
+    dict(name='up', type='crane', forward=0.0, rise=0.5, drop=0.1),  # 0.5 m up, tilting down to 21 deg (limit 25)
+    dict(name='turn', type='pan', a0=-30, a1=30),  # in place, 30 deg to either side
+    dict(name='orbit', type='arc', a0=-30, a1=30),  # around the point 2 m ahead, 30 deg to either side
+)
+
+
+def tally(rows):
+    """Per departure: starts tried, starts rejected (motion limits, or a start camera looking straight up or down),
+    tier shares over the audited frames, and the share of the remaining starts with no audited frame in tier C."""
+    out = {}
+    for name in dict.fromkeys(r['departure'] for r in rows):
+        mine = [r for r in rows if r['departure'] == name]
+        kept = [r for r in mine if r['A'] is not None]
+        frames = sum(r['A'] + r['B'] + r['C'] for r in kept)
+        out[name] = dict(
+            tried=len(mine),
+            rejected=len(mine) - len(kept),
+            **{k: (sum(r[k] for r in kept) / frames if frames else None) for k in 'ABC'},
+            without_C=(sum(r['C'] == 0 for r in kept) / len(kept) if kept else None),
+        )
+    return out
+
+
+def offpath(scene, out, *, step=None):
+    """How the scene holds up off the capture path: the OFFPATH departures from evenly spaced training cameras.
+
+    Each path is sampled and audited as in `search` (30 fps, every 10th frame, the same motion limits); `step` is the
+    spacing of the start cameras (default: min(training cameras, 40) evenly spaced starts). Each start is audited
+    with its own camera's lens. The departures look level along the start camera's heading
+    (the templates' convention), not along its own pitch. Writes OUT (a .json: per-start rows and `tally`) and a
+    contact sheet beside it with the middle frame of the three best and three worst starts of each departure.
+    """
+    import numpy as np
+    from recon.io.scene import load_scene
+    from . import render as R, path as P
+    from .coverage import Coverage
+    from .templates import make
+    from ._search import evaluate
+
+    if Path(out).suffix != '.json':
+        raise ValueError('offpath writes JSON: give an output path ending in .json (the contact sheet goes beside it)')
+    sc = load_scene(scene)
+    if step is not None and step < 1:
+        raise ValueError('step must be positive')
+    n = len(sc.train_c2w)
+    starts = range(0, n, step) if step else np.unique(np.linspace(0, n - 1, min(n, 40)).round().astype(int))
+    up = sc.world_up / np.linalg.norm(sc.world_up)
+
+    def lens(k, w, h):  # a start camera's own intrinsics at (w, h), pixel centres kept
+        sx, sy = w / sc.width, h / sc.height
+        return np.array([[k[0, 0] * sx, 0, (k[0, 2] + 0.5) * sx - 0.5], [0, k[1, 1] * sy, (k[1, 2] + 0.5) * sy - 0.5], [0, 0, 1]], np.float32)
+    cov = Coverage(sc)
+    rows, tiles = [], []
+    for spec in OFFPATH:
+        mine = []
+        for hero in (int(i) for i in starts):
+            forward = sc.train_c2w[hero, :3, 2]
+            if np.linalg.norm(forward - up * (forward @ up)) < 1e-3:
+                r = dict(score=None, A=None, B=None, C=None, rejected='start camera looks straight up or down')
+            else:
+                r = evaluate(sc, cov, make(sc, dict(spec, hero=hero)), sc.train_K[hero]) or dict(
+                    score=None, A=None, B=None, C=None, rejected='motion limits'
+                )
+            mine.append(dict(departure=spec['name'], hero=hero, frame=int(sc.train_ids[hero]), **r))
+        rows += mine
+        ranked = sorted((r for r in mine if r['score'] is not None), key=lambda r: r['score'])
+        for r in ranked[:3] + ranked[-3:] if len(ranked) > 6 else ranked:
+            s = make(sc, dict(spec, hero=r['hero']))
+            t, pos, look = P.sample(P.Shot('x', s['keys'], s['speed'], s['ease']), sc.world_up)
+            pose = P.c2w(pos, look, sc.world_up).astype(np.float32)[len(t) // 2]
+            rgb = R.draw(cov.splats, pose, lens(sc.train_K[r['hero']], 384, 216), 384, 216)
+            tiles.append(((rgb * 255).round().astype(np.uint8), f"{spec['name']} frame {r['frame']} A{r['A']} B{r['B']} C{r['C']}"))
+    result = dict(step=step, starts=[int(i) for i in starts], departures=list(OFFPATH), tally=tally(rows), rows=rows)
+    dump(out, result)
+    if not tiles:
+        Path(out).with_suffix('.jpg').unlink(missing_ok=True)  # no stale sheet when no start is usable
+    contact(tiles, Path(out).with_suffix('.jpg'), columns=6)
+    return result['tally']
 
 
 def growth(
