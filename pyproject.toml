@@ -10,7 +10,9 @@ license = "Apache-2.0"
 license-files = ["LICENSE", "licenses/*.txt", "THIRD_PARTY_NOTICES.md"]
 dependencies = ["numpy>=1.24", "scipy>=1.10", "PyYAML>=6"]
 [project.optional-dependencies]
-core = ["opencv-python>=4.8", "pycolmap==4.2.0", "Pillow>=9"]
+# pycolmap is installed separately: the CUDA build with GPU bundle adjustment (recon/docs/INSTALL.md), or `colmap-cpu`.
+core = ["opencv-python>=4.8", "Pillow>=9"]
+colmap-cpu = ["pycolmap>=4.2.0,<4.3"]
 train = ["torch>=2.4", "torchvision", "gsplat==1.5.3", "torchmetrics", "fused-ssim"]
 bag = ["rosbags>=0.10"]
 lidar = ["rosbags>=0.10", "numba>=0.59"]
@@ -24,7 +26,8 @@ include = ["recon*", "recon_core"]
 exclude = ["recon_core.tests", "recon_core.tests.*"]
 namespaces = false
 [tool.pytest.ini_options]
-pythonpath = ["."]
+pythonpath = [".", "tests"]
+markers = ["gpu: runs a GPU path of the pipeline; needs a CUDA device (the gate runs these on their own line)"]
 [tool.ruff]
 line-length = 120
 # recon_core also runs on the onboard Python 3.8.

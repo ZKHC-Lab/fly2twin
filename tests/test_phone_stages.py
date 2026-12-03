@@ -177,8 +177,9 @@ def test_extract_indices_follow_decoder_frames_across_timestamp_gap(tmp_path):
     from recon.video.extract_frames import extract_frames, passthrough
 
     video = tmp_path / 'gap.mov'
+    # 128x96: NVDEC, the default decoder, refuses frames below 96x64 (64x48 failed its one-frame probe).
     subprocess.run(
-        ['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=64x48:rate=30', '-frames:v', '60',
+        ['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=128x96:rate=30', '-frames:v', '60',
          '-vf', "setpts='(N+5*gte(N\\,30))/30/TB'", *passthrough(),
          '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-video_track_timescale', '600', str(video)],
         check=True,

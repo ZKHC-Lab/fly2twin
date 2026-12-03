@@ -143,7 +143,8 @@ def config(folder, video, cache):
             quality=2,
             hdr='off',
         ),
-        sfm=dict(camera_model='SIMPLE_RADIAL', overlap=10, loop_keyframes=0, max_features=4096, threads=1),
+        # The gate runs this pipeline without a GPU (CUDA_VISIBLE_DEVICES=''): features and BA on the CPU here only.
+        sfm=dict(camera_model='SIMPLE_RADIAL', overlap=10, loop_keyframes=0, max_features=4096, threads=1, gpu=False),
         pose=dict(provider='vggt', refine='none', metric=dict(camera_height_m=1.4)),
         split=dict(mode='holdout', exclude_blur=False),
         depth=dict(cache=str(cache), resolution=list(DEPTH_SIZE)),

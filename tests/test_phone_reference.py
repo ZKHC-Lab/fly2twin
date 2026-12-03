@@ -18,31 +18,33 @@ cv2 = pytest.importorskip('cv2')
 pycolmap = pytest.importorskip('pycolmap')
 pytest.importorskip('torch')
 
-RECORDED = dict(pycolmap='4.2.0', opencv='4.11.0', numpy='1.26.4', ffmpeg='6.1.1-3ubuntu5')
+# 2026-12-03: pycolmap 4.2.1 built with CUDA, cuDSS and SuiteSparse (recon/docs/INSTALL.md); frames decoded with NVDEC and the
+# clouds fused on the GPU by default, which give the same bytes as the CPU paths (tests/test_gpu_paths.py).
+RECORDED = dict(pycolmap='4.2.1', opencv='4.11.0', numpy='1.26.4', ffmpeg='6.1.1-3ubuntu5')
 EXPECTED = {
-    'fuse/cache/depth_m.npy': 'd8ffd36a853e30bea19fbc05783e08d6dd8cff2710dcce32f018125cdd421909',
+    'fuse/cache/depth_m.npy': '9a6aac025ef5f6c3ff7b9e3a9a1308bc89ffaf1e68f4aac766c5e3569d893347',
     'fuse/cache/frames.npz:frame_ids': '34db26d52d64a39a0b665d1b83dbeb4bac579e2d8cbc15974a59f4134beb3ac3',
     'fuse/cache/good.npy': '8a95f646ac3aa738b21470450f8d31ee07bc4bec19d54adc8bcd219f499c6abd',
     'fuse/cache/good_init.npy': 'b609d871f73db0cb311ce53450572f1dbbdb066b03c3606356d0d867cf248a15',
-    'fuse/gaussian_init.npz:colors': '237f64ed4e767dcb84bf07987ad6b0a64406636a0ab18e0432af2f3d4017d084',
-    'fuse/gaussian_init.npz:points': '9b98357ffb11f811639787b40f80ef76e70686a272c446c3128203543b7eef8d',
-    'fuse/initial.npz:colors': '9741363aca6fed188c57e25b78341ea8697534e9f9c7950e9689ad646b46cddd',
-    'fuse/initial.npz:points': '3f654eaed20544ec16616d0fdaba3876cc5fc0cf5e62825ed1c238867381e363',
-    'fuse/report.json': '1c91dd6b053d9486ce23d21691cd9b0ba86720500357f9117b2533057f7f7b80',
+    'fuse/gaussian_init.npz:colors': '95cab8368e2162c7736db2bf92585067c2d0bd266653ce327a76a9adb6c4b73b',
+    'fuse/gaussian_init.npz:points': 'd0507536afcd8d854a50830f52baa86083548e183b9611af6dc176ace4c9b891',
+    'fuse/initial.npz:colors': 'f56a7744bd03715afde5754278ff510a1390730732c83df84f2a98269fe7ae59',
+    'fuse/initial.npz:points': '3ebc0bdac05a3ffbc3c901258bfcd62beb32ad84fae0b0272dfed6e7a0112714',
+    'fuse/report.json': '62fb9b9338a6713134838407f1516788dd1bed038a2d9696516efc905dbc630e',
     'fuse/scales.npz:frame_ids': '6bd48b2e256252fc36cff065873fd0d722aaf36164bce455e48f6372a1b3afca',
-    'fuse/scales.npz:scales': 'f50712eb8fa59d6186a27fe989916566b7a4b7eff7271a0f99c9c8d1576a5da3',
-    'fuse/scales.npz:window_scales': '1366bd2a8f49b82499734a0e5e6742114cf32be34f6f7b3b1eb254e1c7756eaf',
-    'load_data[drone]': '5e5e3d679ba28bc935ea2b728441ce4d153658865102c7d0160b0904e8483b4b',
-    'load_data[start]': '97c7dd94c9c675c72f392b37a2a51d47b84ffa7e8a09aaea4dcc7916900db0af',
-    'load_data[phone]': '53f98f319c6fedcbce666ced4516638c5c715cb5690c84be43b17eb395f60ee8',
-    'pose/cameras.npz:K': '46bebd608ae07bbce0c927d7ebb1f9f3f31be0e5a9e160baabf8bc9f69afe3da',
+    'fuse/scales.npz:scales': 'bffc036a7980297a78a98316fa0dee47c4207e3befd1551e470dc13803793de5',
+    'fuse/scales.npz:window_scales': '8859735b557e7b92739b214c6f18b1782a19f9fb1672439a5108f5971bac3ef5',
+    'load_data[drone]': '0dde99bcbdca17dd1820ab606ac65bbf33a0b3467ee90a599a6b94a2805d7379',
+    'load_data[start]': '5bf4e662c60046005e88740c113e28fb56948c3b0ddb2f7193de21cdfb7a79af',
+    'load_data[phone]': '8c165cd94b801034976a9ccaf7615217c60686d1bb4617ddbcbfb7cf74c5eb01',
+    'pose/cameras.npz:K': '2f3f5daf5afdf37810235cfbd7e3736ac9dc500285abc779ce76f504dde6b990',
     'pose/cameras.npz:blur': '26b4748cc6e737e2c889716f0fe9a76c0d426effeb36e7e152cc463617dc656a',
-    'pose/cameras.npz:c2w': '741736ee8dca53ae19ad9e3283d3e67009c86b15fa4f5b7247f28535e5f3e240',
-    'pose/cameras.npz:colors': 'e48d6da555927deb45173ba08986b8707d5b5c8fabbe6b302bd90dd1579daee3',
+    'pose/cameras.npz:c2w': 'c56a24c38cf2343c6410f7b573c43e6e023c9beebcf0dc2c2c10b10b228bab9a',
+    'pose/cameras.npz:colors': '95132f5b49f85607fcc8d30d44727ba22e15b38d60c5ad016d2c0f1c8958ee54',
     'pose/cameras.npz:frame_ids': '34db26d52d64a39a0b665d1b83dbeb4bac579e2d8cbc15974a59f4134beb3ac3',
-    'pose/cameras.npz:points': '68367f6d0cdbdbd54bc25a4f6eccc768c6a3e8b1dba5960823a87f06755158f9',
+    'pose/cameras.npz:points': '202ea3caab30958e9bf0182a17f55b64b2cdb4d6b5abc0c6a1b68214cd1660e0',
     'pose/cameras.npz:timestamp_ns': '3a57b5b7eeecd8507a2da7712b1bcbd509c6c9e50db64617e5f67ecea57c4504',
-    'pose/report.json:scale': '564bb87d6739e118b617b8fc861db07144cfe8e6d2d1d25235c9bc79a9310b73',
+    'pose/report.json:scale': '6a6d36444d4dfb55a4ace08c6f40ee203f94029887a5dc6cb67e518232b9e414',
     'pose/undistorted': 'f6a47d77c7dd19d20f0d0d3d5d4cadee70e5ac6ce946f415a9e2a6b5a71c3b7d',
     'prepare/frames': '1975b136e5b2c34b44edc5759839c36c5205ece2272e6ef1de90ff145cd92262',
     'prepare/inputs.npz:K': '7ab6bbecb70919a97345c95bd5794464aaf924884e870d9089fc6d7d4fee79bb',
@@ -165,6 +167,29 @@ def test_phone_video_through_fusion(tmp_path, monkeypatch):
     assert abs(scale - 1) < 0.1  # metres from the assumed 1.4 m camera height (the floor fit on sparse points is rough)
     assert abs(report['original_K'][0][0] / K[0, 0] - 1) < 0.02 and abs(report['distortion'][0]) < 0.01
     assert abs(found_K[0, 0] / K[0, 0] - 1) < 0.02
+    # The pose stage's database was checkpointed before it was recorded: no WAL with writes left, and a later reader
+    # (closing its connection removes SQLite's side files) neither loses rows nor invalidates the record.
+    import sqlite3
+
+    database = root / 'pose/database.db'
+    recorded = json.loads((root / 'pose/complete.json').read_text())['outputs']
+    assert 'database.db' in recorded and not [p for p in recorded if p.endswith(('-wal', '-shm'))]
+    assert not (root / 'pose/database.db-wal').exists() or (root / 'pose/database.db-wal').stat().st_size == 0
+    with sqlite3.connect(database) as con:
+        rows = con.execute('select count(*) from two_view_geometries').fetchone()[0]
+    con.close()
+    assert rows > 0 and run(phone_scene.config(tmp_path, video, cache), through='fuse') == root
+    # A write that stays in the WAL (a connection still open) changes the database: the record no longer holds.
+    writer = sqlite3.connect(database)
+    writer.execute('PRAGMA wal_autocheckpoint=0')
+    writer.execute('create table extra (x)')
+    writer.commit()
+    try:
+        assert (root / 'pose/database.db-wal').stat().st_size > 0
+        with pytest.raises(RuntimeError, match='artifact changed'):
+            run(phone_scene.config(tmp_path, video, cache), through='fuse')
+    finally:
+        writer.close()
     found = environment()
     if found != RECORDED:
         pytest.skip(f'digests recorded with {RECORDED}, found {found}')

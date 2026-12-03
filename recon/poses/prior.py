@@ -65,20 +65,27 @@ def reconstruct(data, images, out, settings):
         camera_model='PINHOLE', camera_params=','.join(map(str, [K[0, 0], K[1, 1], K[0, 2], K[1, 2]]))
     )
     db = out / 'sift.db'
+    # The offline pipeline passes sfm.gpu (on by default); a caller that does not choose (the onboard landing BA on the
+    # NX, whose pycolmap has no CUDA build) gets the GPU exactly when this pycolmap has one.
+    gpu = bool(pc.has_cuda if settings.get('gpu') is None else settings['gpu'])
+    if gpu and not pc.has_cuda:
+        raise RuntimeError('sfm.gpu (on by default) needs a CUDA build of pycolmap: replace the installed pycolmap with one '
+                           '(recon/docs/INSTALL.md), or set sfm.gpu: false')
+    device = pc.Device.cuda if gpu else pc.Device.cpu
     pc.extract_features(
         db,
         images,
         image_names=data['image_names'],
         camera_mode=pc.CameraMode.SINGLE,
         reader_options=reader,
-        extraction_options=pc.FeatureExtractionOptions(num_threads=4, use_gpu=False),
-        device=pc.Device.cpu,
+        extraction_options=pc.FeatureExtractionOptions(num_threads=4, use_gpu=gpu),
+        device=device,
     )
     number_by_name(db)
     stage('sift_extraction', tick)
     tick = time.perf_counter()
     # One matcher thread: concurrent FAISS matchers (pycolmap 4.2) lose matches on a few dozen pairs, differently every run.
-    matching = pc.FeatureMatchingOptions(num_threads=1, use_gpu=False)
+    matching = pc.FeatureMatchingOptions(num_threads=1, use_gpu=gpu)
     # Unseeded RANSAC continues each worker's thread-local PRNG, so a pair's result depends on scheduling.
     verification = pc.TwoViewGeometryOptions()
     verification.ransac.num_threads = 1
@@ -90,7 +97,7 @@ def reconstruct(data, images, out, settings):
             overlap=15, quadratic_overlap=False, loop_detection=False, num_threads=4
         ),
         verification_options=verification,
-        device=pc.Device.cpu,
+        device=device,
     )
     import sqlite3
 
@@ -115,7 +122,7 @@ def reconstruct(data, images, out, settings):
             matching_options=matching,
             pairing_options=pc.ImportedPairingOptions(match_list_path=pair_file),
             verification_options=verification,
-            device=pc.Device.cpu,
+            device=device,
         )
     stage('sift_matching', tick)
     tick = time.perf_counter()
@@ -132,6 +139,7 @@ def reconstruct(data, images, out, settings):
         out,
         sigma=settings.get('position_sigma_m', 0.05),
         rotation_sigma_deg=settings.get('rotation_sigma_deg'),
+        gpu=gpu,
     )
     stage('global_ba', tick)
     dump(

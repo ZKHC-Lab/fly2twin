@@ -4,7 +4,9 @@ numpy==1.26.4
 scipy==1.15.3
 PyYAML==6.0.3
 opencv-python==4.11.0.86
-pycolmap==4.2.0
+# pycolmap built from source with CUDA, cuDSS and SuiteSparse (recon/docs/INSTALL.md, GPU bundle adjustment); the
+# PyPI wheels' Ceres has no CUDA, their BA solves on the CPU. tools/env/check_env.py checks the build, not only the version.
+pycolmap==4.2.1
 torch==2.7.1+cu128
 torchvision==0.22.1+cu128
 # Public distribution installed locally for the final CPU tests and GPU reproduction.

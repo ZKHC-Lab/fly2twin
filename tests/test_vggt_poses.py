@@ -10,6 +10,18 @@ from scipy.spatial.transform import Rotation
 
 from recon.poses import vggt
 
+def _cuda():
+    try:
+        import torch
+
+        return torch.cuda.is_available()
+    except ImportError:
+        return False
+
+
+# Every pose-graph test runs for the CPU solver and the GPU one (recon/poses/graph_gpu.py, sfm.gpu).
+SOLVERS = [False, pytest.param(True, marks=[pytest.mark.gpu, pytest.mark.skipif(not _cuda(), reason='needs a CUDA device')])]
+
 H, W, FOCAL = 36, 64, 40.0
 K = np.array([[FOCAL, 0, W / 2], [0, FOCAL, H / 2], [0, 0, 1.0]])
 ROOM = np.array([[-5.0, 5.0], [-2.0, 2.0], [-4.0, 4.0]])  # x, y, z walls
@@ -119,19 +131,21 @@ def room_links(poses, rng, a, b, drift=None, noise=0.0, n=40, pairs=6, shift=Non
     return links
 
 
-def test_pose_graph_leaves_a_correct_chain_alone(scene):
+@pytest.mark.parametrize('gpu', SOLVERS)
+def test_pose_graph_leaves_a_correct_chain_alone(scene, gpu):
     poses, windows, placed = scene
     rng = np.random.default_rng(1)
-    corrections, info = vggt.pose_graph(windows, placed, room_links(poses, rng, 0, 2) + room_links(poses, rng, 1, 3) + room_links(poses, rng, 0, 4))
+    corrections, info = vggt.pose_graph(windows, placed, room_links(poses, rng, 0, 2) + room_links(poses, rng, 1, 3) + room_links(poses, rng, 0, 4), gpu=gpu)
     assert info['pair_residual_median_before'] < 1e-9 and info['pairs_dropped'] == 0
     np.testing.assert_allclose([c.scale for c in corrections], 1.0, atol=1e-6)
     _, found = vggt.frame_poses(windows, placed, corrections)
     assert error(found, poses) < 1e-4
-    untouched, info = vggt.pose_graph(windows, placed, [])
+    untouched, info = vggt.pose_graph(windows, placed, [], gpu=gpu)
     assert [c.scale for c in untouched] == [1.0] * 5 and info['pairs'] == 0 and info['solves'] == []
 
 
-def test_pose_graph_repairs_accumulated_drift(scene):
+@pytest.mark.parametrize('gpu', SOLVERS)
+def test_pose_graph_repairs_accumulated_drift(scene, gpu):
     poses, windows, placed = scene
 
     def drift_of(k):  # 3% scale, 1.2 degrees and a few centimetres more with every window, as a chain drifts
@@ -147,7 +161,7 @@ def test_pose_graph_repairs_accumulated_drift(scene):
     _, before = vggt.frame_poses(windows, drifted)
     rng = np.random.default_rng(2)
     links = sum((room_links(poses, rng, a, b, drift, pairs=20) for a, b in ((0, 4), (1, 3), (0, 2))), [])
-    corrections, info = vggt.pose_graph(windows, drifted, links)
+    corrections, info = vggt.pose_graph(windows, drifted, links, gpu=gpu)
     _, after = vggt.frame_poses(windows, drifted, corrections)
     assert error(before, poses) > 0.01
     assert error(after, poses) < 0.25 * error(before, poses)
@@ -156,38 +170,79 @@ def test_pose_graph_repairs_accumulated_drift(scene):
     assert abs(corrections[4].scale * 1.03**4 - 1) < 0.02
 
 
-def test_pose_graph_does_not_shrink_windows_that_are_not_tied_to_the_first(scene):
+@pytest.mark.parametrize('gpu', SOLVERS)
+def test_pose_graph_does_not_shrink_windows_that_are_not_tied_to_the_first(scene, gpu):
     poses, windows, placed = scene
     rng = np.random.default_rng(3)  # noisy depth, no link to window 0
     links = room_links(poses, rng, 1, 3, noise=0.03, pairs=30) + room_links(poses, rng, 2, 4, noise=0.03, pairs=30)
-    corrections, _ = vggt.pose_graph(windows, placed, links)
+    corrections, _ = vggt.pose_graph(windows, placed, links, gpu=gpu)
     np.testing.assert_allclose([c.scale for c in corrections], 1.0, atol=0.01)
 
 
-def test_noisy_depth_on_a_correct_chain_moves_nothing_much(scene):
+@pytest.mark.parametrize('gpu', SOLVERS)
+def test_noisy_depth_on_a_correct_chain_moves_nothing_much(scene, gpu):
     """The input is already right: 3% depth noise along each camera's own ray must not bend or rescale the chain."""
     poses, windows, placed = scene
     for seed in (4, 5):
         rng = np.random.default_rng(seed)
         links = sum((room_links(poses, rng, a, b, noise=0.03, pairs=25) for a, b in ((0, 1), (1, 2), (2, 3), (3, 4), (0, 4), (1, 3))), [])
-        corrections, info = vggt.pose_graph(windows, placed, links)
+        corrections, info = vggt.pose_graph(windows, placed, links, gpu=gpu)
         np.testing.assert_allclose([c.scale for c in corrections], 1.0, atol=0.01)
         _, found = vggt.frame_poses(windows, placed, corrections)
         assert error(found, poses) < 0.003 and info['pairs_dropped'] <= 2
 
 
-def test_matches_between_look_alike_places_do_not_drag_the_chain(scene):
+@pytest.mark.parametrize('gpu', SOLVERS)
+def test_matches_between_look_alike_places_do_not_drag_the_chain(scene, gpu):
     poses, windows, placed = scene
     rng = np.random.default_rng(6)
     true = sum((room_links(poses, rng, a, b, noise=0.02, pairs=12) for a, b in ((0, 1), (1, 2), (2, 3), (3, 4), (0, 4))), [])
     false = room_links(poses, rng, 1, 3, noise=0.02, pairs=6, shift=np.array([1.5, 0.0, 0.8]))
-    corrections, info = vggt.pose_graph(windows, placed, true + false)
+    corrections, info = vggt.pose_graph(windows, placed, true + false, gpu=gpu)
     _, found = vggt.frame_poses(windows, placed, corrections)
     assert info['pairs_dropped'] >= 5
     assert error(found, poses) < 0.005
 
 
-def test_loop_closure_made_of_bad_matches_only_leaves_the_chain(scene):
+def test_a_degenerate_pair_is_judged_on_its_own_extent():
+    """Where the origin is does not matter: a valid point 1e-4 from a camera stays valid 256 or 1e4 units away from
+    the origin (review counterexample, 2026-12-03); a point at the centre and a NaN are degenerate."""
+    rng = np.random.default_rng(0)
+    Pa = rng.normal(size=(30, 3)) + [0, 0, 3]
+    Pb, ca, cb = Pa + 1e-3 * rng.normal(size=(30, 3)), np.zeros(3), np.array([0.2, 0, 0])
+    Pa[0] = cb + [1e-4, 0, 0]
+    for shift in (0.0, 256.0, 1e4):
+        assert not vggt.degenerate_pair((0, 1, Pa + shift, Pb + shift, ca + shift, cb + shift))
+    at = Pa.copy()
+    at[0] = cb
+    assert vggt.degenerate_pair((0, 1, at, Pb, ca, cb))
+    bad = Pb.copy()
+    bad[3, 1] = np.nan
+    assert vggt.degenerate_pair((0, 1, Pa, bad, ca, cb))
+
+
+@pytest.mark.parametrize('gpu', SOLVERS)
+def test_a_pair_with_an_undefined_residual_is_left_out(scene, gpu):
+    """A lifted point exactly at the other camera's centre has no viewing direction: the pair is counted and left out,
+    the other pairs still repair nothing on a correct chain, and nothing becomes NaN."""
+    poses, windows, placed = scene
+    rng = np.random.default_rng(1)
+    links = room_links(poses, rng, 0, 2) + room_links(poses, rng, 1, 3)
+    a, b, Pa, Pb, ca, cb = links[0]
+    Pa, Pb = Pa.copy(), Pb.copy()
+    Pa[0] = Pb[0] = cb
+    links[0] = (a, b, Pa, Pb, ca, cb)
+    a, b, Pa, Pb, ca, cb = links[1]
+    Pa = Pa.copy()
+    Pa[0] = cb  # one end only: the identity correction would move it off the centre by rounding (review, 2026-12-03)
+    links[1] = (a, b, Pa, Pb, ca, cb)
+    corrections, info = vggt.pose_graph(windows, placed, links, gpu=gpu)
+    assert info['pairs_undefined'] == 2 and all(np.isfinite(s['cost']) for s in info['solves'])
+    np.testing.assert_allclose([c.scale for c in corrections], 1.0, atol=1e-6)
+
+
+@pytest.mark.parametrize('gpu', SOLVERS)
+def test_loop_closure_made_of_bad_matches_only_leaves_the_chain(scene, gpu):
     """The only pair is a match between two places 3.6 m apart: the chain cannot bend that far, the pair still
     disagrees after the solve, and no camera may move.
 
@@ -197,7 +252,7 @@ def test_loop_closure_made_of_bad_matches_only_leaves_the_chain(scene):
     poses, windows, placed = scene
     rng = np.random.default_rng(6)
     false = room_links(poses, rng, 1, 3, pairs=1, shift=np.array([3.0, 0.0, 2.0]))
-    corrections, info = vggt.pose_graph(windows, placed, false)
+    corrections, info = vggt.pose_graph(windows, placed, false, gpu=gpu)
     assert info['pairs_dropped'] == len(false) and 'loop_closure_rejected' in info and 'loop_warning' in info
     np.testing.assert_array_equal([c.scale for c in corrections], 1.0)
     _, plain = vggt.frame_poses(windows, placed)

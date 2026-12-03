@@ -47,6 +47,53 @@ def passthrough():
     return ['-vsync', 'passthrough'] if old else ['-fps_mode', 'passthrough']
 
 
+# Streams NVDEC is used for (codec, pixel format): the phone codecs, 4:2:0. Others (ProRes, 4:2:2 / 4:4:4 chroma, MPEG-2,
+# unreported pixel formats) are decoded on the CPU on purpose and reported: ffmpeg would otherwise fall back to its
+# software decoder for an unsupported stream without saying so.
+NVDEC = {
+    'h264': ('yuv420p', 'yuvj420p'),
+    'hevc': ('yuv420p', 'yuvj420p', 'yuv420p10le'),
+    'av1': ('yuv420p', 'yuv420p10le'),
+    'vp9': ('yuv420p', 'yuv420p10le'),
+}
+
+
+def decoder(meta, gpu):
+    """(ffmpeg input options, the filter that must come first, a description of the decoder) for NVDEC or the CPU.
+
+    NVDEC's frames are those of the software decoder (H.264 and HEVC decoding is exact; measured 2026-12-03 on two
+    phone videos: identical YUV), but they arrive in another pixel layout (nv12 / p010), from which ffmpeg converts
+    and scales along another path: the stream's own pixel format first makes every later filter see the frames the
+    software decoder gives, so the output is the same bytes. Without a CUDA device ffmpeg stops with an error.
+    """
+    if not gpu:
+        return [], '', 'cpu (extract.gpu: false)'
+    codec, pix_fmt = meta.get('codec'), meta.get('pix_fmt')
+    if pix_fmt not in NVDEC.get(codec, ()):
+        return [], '', f'cpu ({codec} {pix_fmt}: outside the streams NVDEC is used for, h264/hevc/av1/vp9 4:2:0)'
+    return ['-hwaccel', 'cuda'], f'format={pix_fmt},', 'nvdec'
+
+
+def choose_decoder(video, meta, gpu):
+    """`decoder`, with NVDEC checked on the first frame: frames kept in GPU memory must come out of it (`hwdownload`
+    fails on frames the software decoder made), so a stream ffmpeg would quietly decode on the CPU stops here."""
+    options, first, what = decoder(meta, gpu)
+    if what == 'nvdec':
+        layout = 'p010le' if '10' in meta['pix_fmt'] else 'nv12'
+        # -noautorotate: ffmpeg 4.4 would insert its software transpose for rotated (portrait) phone videos, which
+        # does not take GPU frames; the probe only asks whether NVDEC decodes the stream.
+        probe_cmd = ['ffmpeg', '-v', 'error', '-nostdin', '-noautorotate', '-hwaccel', 'cuda', '-hwaccel_output_format', 'cuda', '-i', str(video),
+                     '-map', '0:v:0', '-frames:v', '1', '-vf', f'hwdownload,format={layout}', '-f', 'null', '-']
+        result = subprocess.run(probe_cmd, capture_output=True, text=True)
+        if result.returncode:
+            raise RuntimeError(
+                f'extract.gpu: NVDEC did not decode {video} ({meta.get("codec")} {meta["pix_fmt"]}): '
+                f'{result.stderr.strip()[-500:]}; set extract.gpu: false to decode on the CPU'
+            )
+    return options, first, what
+
+
+
 def probe(video):
     result = run(
         [
@@ -159,16 +206,18 @@ def image_motion(previous, frame, grid):
     return float(np.median(np.linalg.norm((moved - grid)[ok, 0], axis=1)) / frame.shape[1])
 
 
-def sharpness_scan(meta, video, width, motion=False):
+def sharpness_scan(meta, video, width, motion=False, decode=([], '', 'cpu')):
     """Decode every frame as low-res luma; return the Laplacian variance per frame, the scan height and, with
-    `motion`, the image motion from the previous frame (0 for the first frame)."""
+    `motion`, the image motion from the previous frame (0 for the first frame). `decode`: from `choose_decoder`."""
     height = max(2, int(round(width * meta['height'] / meta['width'] / 2)) * 2)
-    chain = f'scale={width}:{height}:flags=area,format=gray'
+    options, first, _ = decode
+    chain = f'{first}scale={width}:{height}:flags=area,format=gray'
     cmd = [
         'ffmpeg',
         '-v',
         'error',
         '-nostdin',
+        *options,
         '-i',
         str(video),
         '-map',
@@ -263,7 +312,7 @@ def frames_for_motion(motion, step, minimum, cap):
     )
 
 
-def extract(video, out, dense, keep, meta, hdr, long_edge, quality):
+def extract(video, out, dense, keep, meta, hdr, long_edge, quality, decode=([], '', 'cpu')):
     """Single pass with an explicit frame-number select expression.
 
     `frames_sfm/` receives every dense frame; `frames/` links the kept frames.
@@ -275,12 +324,14 @@ def extract(video, out, dense, keep, meta, hdr, long_edge, quality):
             raise FileExistsError(f'Use a fresh extraction directory: {stale.resolve()}')
     folder.mkdir(parents=True)
     expression = '+'.join(f'eq(n\\,{index})' for index in dense)
-    chain = f"select='{expression}',{display_chain(meta, hdr, long_edge)}"
+    options, first, _ = decode
+    chain = f"{first}select='{expression}',{display_chain(meta, hdr, long_edge)}"
     cmd = [
         'ffmpeg',
         '-v',
         'error',
         '-nostdin',
+        *options,
         '-i',
         str(video),
         '-map',
@@ -338,6 +389,7 @@ def extract_frames(
     sfm_multiple=3,
     motion_step=None,
     max_frames=6000,
+    gpu=True,
 ):
     """Select and write the frames; `extract` settings of the config map onto these keywords.
 
@@ -348,7 +400,10 @@ def extract_frames(
     keeps as many more as the image motion of the whole video asks for at that step between kept frames, up to
     max_frames (`frames_for_motion`); the frames are still the sharpest of equal time bins.
     `prepare_video` passes the kept frames to both pose estimation and the later stages.
+    gpu: decode on the GPU (NVDEC, `decoder`); the frames are the same bytes as with the software decoder.
     """
+    if not isinstance(gpu, bool):
+        raise ValueError(f'extract.gpu must be true or false, not {gpu!r}')
     if hdr not in ('auto', 'on', 'off'):
         raise ValueError(f'extract.hdr must be auto, on or off, not {hdr!r}')
     if train_subset not in ('all', 'subset'):
@@ -367,7 +422,8 @@ def extract_frames(
     print(json.dumps(dict(event='probe', **meta, hdr=hdr_on)), flush=True)
 
     started = time.perf_counter()
-    sharpness, scan_height, motion = sharpness_scan(meta, video, scan_width, motion=motion_step is not None)
+    decode = choose_decoder(video, meta, gpu)
+    sharpness, scan_height, motion = sharpness_scan(meta, video, scan_width, motion=motion_step is not None, decode=decode)
     multiple = max(1, sfm_multiple)
     count, by_motion = target_frames * multiple, None
     if motion_step is not None:
@@ -384,7 +440,7 @@ def extract_frames(
     picked = np.array([sharpness[i] for i in frames])
     median = float(np.median(picked))
     blurry = [int(frames[i]) for i in np.flatnonzero(picked < 0.3 * median)]
-    extraction = extract(video, out, dense, frames, meta, hdr_on, long_edge, quality)
+    extraction = extract(video, out, dense, frames, meta, hdr_on, long_edge, quality, decode=decode)
 
     rows = [
         dict(index=int(i), frame=int(f), sharpness=float(sharpness[f]), time_s=round(float(f) / meta['fps'], 3))
@@ -400,6 +456,7 @@ def extract_frames(
                 'zscale linear npl=100 -> bt709 primaries -> hable -> bt709 transfer/matrix' if hdr_on else 'none'
             ),
             filter_chain=display_chain(meta, hdr_on, long_edge),
+            decoder=decode[2],
             long_edge=long_edge,
             decoded_frames=len(sharpness),
             scan_size=[scan_width, scan_height],

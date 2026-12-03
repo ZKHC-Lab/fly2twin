@@ -21,8 +21,9 @@ def test_uncalibrated_manifest_can_prepare(tmp_path):
 
 
 def fake_colmap(monkeypatch, pc, counts):
-    """Mock pycolmap up to mapping; returns the recorded options of every call."""
+    """Mock pycolmap up to mapping, as a CUDA build (the default sfm.gpu); returns the recorded options of every call."""
     calls = {}
+    monkeypatch.setattr(pc, 'has_cuda', True)
 
     def record(name, result=None):
         def call(*args, **kwargs):
@@ -88,6 +89,8 @@ def test_colmap_defaults_and_sfm_overrides(tmp_path, monkeypatch, settings, mode
     assert ('match_image_pairs' in calls) == loop
     assert calls['extract_features']['reader_options'].camera_model == model
     assert calls['extract_features']['extraction_options'].num_threads == threads
+    assert calls['extract_features']['extraction_options'].use_gpu  # GPU by default
+    assert calls['incremental_mapping']['options'].ba_use_gpu
     assert calls[mapping]['options'].num_threads == threads and calls[mapping]['options'].random_seed == 42
 
 

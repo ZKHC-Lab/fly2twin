@@ -62,6 +62,12 @@ def train(data, out, folder, image, settings):
 
     train_ids, w, h = data['train_indices'], data['width'], data['height']
     workers = int(settings.get('loader_workers', 4))
+    # Frames and depth priors stay on the GPU after their first use, up to `gpu_cache_gb` (default 40% of the card less
+    # 4 GB for the training itself: 34 GB on a 96 GB card, nothing on an 8 GB one): later epochs then read no file and
+    # decode nothing on the CPU. The values are the loader's own (decoded and resized there), only their place moves.
+    # A runtime choice, recorded in train_stats.json and left out of the configuration a checkpoint must match.
+    total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory / 2**30
+    cache_gb = float(settings['gpu_cache_gb']) if settings.get('gpu_cache_gb') is not None else max(0.0, 0.4 * total - 4)
     depth_lambda = float(settings.get('depth_lambda', 0.1))
     depth_form = settings.get('depth_loss', 'log')
     depth_term = DEPTH_LOSSES[depth_form]
@@ -125,7 +131,7 @@ def train(data, out, folder, image, settings):
         cpu_prior_cache_frames=32,
         loader_workers=workers,
     )
-    config['training_settings'] = dict(settings)
+    config['training_settings'] = {k: v for k, v in settings.items() if k != 'gpu_cache_gb'}
     if not depth_lambda:
         config.update(depth_loss=None, prior_resize=None, cpu_prior_cache_frames=0)
     if data.get('arbitrary_scale', False):
@@ -172,10 +178,14 @@ def train(data, out, folder, image, settings):
             local = int(order[place])
             yield local, int(train_ids[local])
 
+    cached, cached_bytes = {}, 0  # frame -> (rgb uint8, prior depth, prior mask, pixels) on the GPU
+
     def inputs(item):
         # Everything a step reads from disk; runs in the loader threads, in the order of sequence().
         local, index = item
         frame = int(data['frame_ids'][index])
+        if frame in cached:  # filled by the training loop only; a frame is never removed
+            return local, index, frame, None, None, None, None
         rgb = image(frame, w, h)
         d, mask = prior(index) if depth_lambda else (None, None)
         return local, index, frame, rgb, d, mask, int(mask.sum()) if depth_lambda else 0
@@ -184,7 +194,16 @@ def train(data, out, folder, image, settings):
     torch.cuda.reset_peak_memory_stats()
     start = time.perf_counter() - before
     for step, (local, index, frame, rgb, d, mask, pixels) in enumerate(ahead(sequence(), inputs, workers), first):
-        target = torch.from_numpy(rgb).cuda().float()[None] / 255
+        if frame in cached:
+            target, prior_d, mask, pixels = cached[frame]
+        else:
+            target = torch.from_numpy(rgb).cuda()
+            used = depth_lambda and pixels >= 2  # the depth term reads the prior: only then is it uploaded
+            prior_d, mask = (torch.from_numpy(d).cuda(), torch.from_numpy(mask).cuda()) if used else (None, None)
+            size = sum(t.numel() * t.element_size() for t in (target, prior_d, mask) if t is not None)
+            if cached_bytes + size <= cache_gb * 2**30:
+                cached[frame], cached_bytes = (target, prior_d, mask, pixels), cached_bytes + size
+        target = target.float()[None] / 255
         if depth_lambda:
             counts[frame] = pixels
         pose = data['c2w'][index : index + 1]
@@ -208,8 +227,6 @@ def train(data, out, folder, image, settings):
         )
         depth_loss = rgb_loss.new_zeros(())
         if depth_lambda and pixels >= 2:
-            mask = torch.from_numpy(mask).cuda()
-            prior_d = torch.from_numpy(d).cuda()
             rendered = prediction[0, ..., 3] * data['meters_per_unit']
             depth_loss = depth_term(rendered, prior_d, mask)
         aniso_loss = anisotropy(splats["scales"])
@@ -262,6 +279,9 @@ def train(data, out, folder, image, settings):
             ))
     torch.cuda.synchronize()
     stats = dict(
+        gpu_cache_gb=round(cache_gb, 1),
+        gpu_cached_frames=len(cached),
+        gpu_cached_gib=round(cached_bytes / 2**30, 2),
         completed_steps=steps,
         train_seconds=time.perf_counter() - start,
         final_gaussians=len(splats['means']),

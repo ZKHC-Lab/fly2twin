@@ -11,7 +11,7 @@ BASE = dict(manifest='frames.json', output='out')
     [
         (dict(colour=1), r'unknown key colour \(the top level allows manifest, video'),
         (dict(train=dict(stepz=10)), r'unknown key train\.stepz \(train allows seed, resolution'),
-        (dict(fusion=dict(revist=True)), r'unknown key fusion\.revist \(fusion allows max_points, init_max_points, revisit\)'),
+        (dict(fusion=dict(revist=True)), r'unknown key fusion\.revist \(fusion allows max_points, init_max_points, revisit, gpu\)'),
         (
             dict(pose=dict(metric=dict(height_m=1.4))),
             r'unknown key pose\.metric\.height_m \(pose\.metric allows camera_height_m, speed_mps, up_from\)',
@@ -55,3 +55,10 @@ def test_sfm_speed_settings_boundary(sfm, message):
     with pytest.raises(ValueError, match=message):
         validate(dict(manifest='m.json', output='out', sfm=sfm, pose=dict(provider='vggt', metric=dict(speed_mps=1.0))))
     validate(dict(manifest='m.json', output='out', sfm=dict(gpu=False, ba_iterations=[100, 25, 25]), pose=dict(provider='vggt', metric=dict(speed_mps=1.0))))
+
+
+@pytest.mark.parametrize('value', [-1, True, 'auto'])
+def test_gpu_cache_gb_is_a_size(value):
+    with pytest.raises(ValueError, match='train.gpu_cache_gb'):
+        validate(dict(manifest='m.json', output='out', train=dict(gpu_cache_gb=value)))
+    validate(dict(manifest='m.json', output='out', train=dict(gpu_cache_gb=0)))

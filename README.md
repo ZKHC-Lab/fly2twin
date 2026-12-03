@@ -99,7 +99,9 @@ Phone row: the video is 3840×2160. 1200 frames are taken (this video has too li
 ```bash
 git clone https://github.com/ZKHC-Lab/fly2twin.git
 cd fly2twin
-# Install a CUDA-matched PyTorch first, then:
+# Install a CUDA-matched PyTorch first, then pycolmap: the CUDA build of recon/docs/INSTALL.md (GPU bundle
+# adjustment), or `pip install pycolmap-cuda12==4.2.1` (SIFT on the GPU, BA on the CPU); then:
+python -m pip install --no-build-isolation git+https://github.com/rahul-goel/fused-ssim@a7c48d6dd7ac  # not on PyPI
 python -m pip install -e '.[core,train]'
 ```
 

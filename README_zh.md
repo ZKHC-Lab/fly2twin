@@ -99,7 +99,9 @@
 ```bash
 git clone https://github.com/ZKHC-Lab/fly2twin.git
 cd fly2twin
-# 先安装与 CUDA 匹配的 PyTorch，再：
+# 先安装与 CUDA 匹配的 PyTorch，再装 pycolmap：recon/docs/INSTALL.md 里自编的 CUDA 版（BA 在 GPU 上），
+# 或 `pip install pycolmap-cuda12==4.2.1`（SIFT 在 GPU 上，BA 在 CPU 上）；然后：
+python -m pip install --no-build-isolation git+https://github.com/rahul-goel/fused-ssim@a7c48d6dd7ac  # 不在 PyPI 上
 python -m pip install -e '.[core,train]'
 ```
 

@@ -269,7 +269,20 @@ def link_residuals(Xa, Xb, Ca, Cb):
     return np.concatenate(out, axis=1)
 
 
-def pose_graph(windows, placed, links, loss_scale=3.0, chain_sigma=CHAIN_SIGMA):
+def degenerate_pair(link):
+    """True when a pair cannot be solved with: a point at a camera centre (no viewing direction from it), or
+    non-finite coordinates. Judged on the pair's own chain coordinates against its own extent, the median distance of
+    its points from the two cameras: applying even the identity correction moves points by rounding, and absolute
+    coordinates depend on where the origin is."""
+    _, _, Pa, Pb, ca, cb = link
+    if not all(np.isfinite(v).all() for v in (Pa, Pb, ca, cb)):
+        return True
+    gaps = [np.linalg.norm(P - C, axis=1) for P in (Pa, Pb) for C in (ca, cb)]
+    extent = float(np.median(np.concatenate(gaps)))
+    return not extent > 0 or min(float(g.min()) for g in gaps) <= 1e-6 * extent
+
+
+def pose_graph(windows, placed, links, loss_scale=3.0, chain_sigma=CHAIN_SIGMA, gpu=False):
     """One similarity correction per window (window 0 fixed); returns ([Correction], info).
 
     Consecutive windows keep the chain's relative placement within `chain_sigma`. Every link (a matched frame
@@ -277,6 +290,7 @@ def pose_graph(windows, placed, links, loss_scale=3.0, chain_sigma=CHAIN_SIGMA):
     the first solve, pairs whose median residual is still above `loss_scale` sigmas are dropped and it is
     solved once more. All terms are ratios or directions, so scaling every window together changes nothing
     (a residual in fixed units would let all windows but the first shrink, window after window).
+    `gpu`: the same problem solved on the GPU (recon/poses/graph_gpu.py: exact Jacobian, Levenberg-Marquardt).
     """
     from scipy.optimize import least_squares
     from scipy.sparse import lil_matrix
@@ -321,7 +335,7 @@ def pose_graph(windows, placed, links, loss_scale=3.0, chain_sigma=CHAIN_SIGMA):
                 if k:
                     pattern[o0:o1, 7 * (k - 1) : 7 * k] = 1
         fit = least_squares(residuals, x, jac_sparsity=pattern, x_scale='jac', max_nfev=200)
-        return fit.x, dict(status=int(fit.status), evaluations=int(fit.nfev), cost=float(fit.cost))
+        return fit.x, dict(status=int(fit.status), evaluations=int(fit.nfev), cost=float(fit.cost), solver='trf-cpu')
 
     def medians(x, active):
         cs = corrections(x)
@@ -329,31 +343,43 @@ def pose_graph(windows, placed, links, loss_scale=3.0, chain_sigma=CHAIN_SIGMA):
 
     x = np.zeros(7 * (W - 1))
     info = dict(pairs=len(links), pairs_dropped=0, solves=[])
-    if links and W > 1:
-        info['pair_residual_median_before'] = float(np.median(medians(x, links)))
-        x, solved = solve(x, links)
+    # Pairs without defined residuals (degenerate_pair) are left out before the solve and counted.
+    defined = [i for i, link in enumerate(links) if not degenerate_pair(link)]
+    info['pairs_undefined'] = len(links) - len(defined)
+    active = defined  # indices of the links in use, ascending
+    if active and W > 1:
+        if gpu:
+            from .graph_gpu import Problem
+
+            problem = Problem(windows, placed, links, edges, pivots, loss_scale, chain_sigma)
+            run, median_of = problem.solve, problem.medians
+        else:
+            run = lambda x, idx: solve(x, [links[i] for i in idx])
+            median_of = lambda x, idx: medians(x, [links[i] for i in idx])
+        info['pair_residual_median_before'] = float(np.median(median_of(x, active)))
+        x, solved = run(x, active)
         info['solves'].append(solved)
-        keep = medians(x, links) <= loss_scale
+        keep = median_of(x, active) <= loss_scale
         if not keep.any():
             # Not one pair agrees with the solution it produced: the corrections come from bad matches only.
             # Keep the chain as it was (found by an independent review, 2026-11-28).
-            x, rejected, links = np.zeros_like(x), links, []
+            x, rejected, active = np.zeros_like(x), active, []
             info['loop_closure_rejected'] = info['loop_warning'] = 'no matched pair within the residual limit after the solve; chain kept'
-            info['pair_residual_median_after'] = float(np.median(medians(x, rejected)))  # against the kept chain
+            info['pair_residual_median_after'] = float(np.median(median_of(x, rejected)))  # against the kept chain
         elif not keep.all():
-            links = [link for link, ok in zip(links, keep) if ok]
-            x, solved = solve(x, links)
+            active = [i for i, ok in zip(active, keep) if ok]
+            x, solved = run(x, active)
             info['solves'].append(solved)
         info.update(pairs_dropped=int((~keep).sum()))
-        if links:
-            info['pair_residual_median_after'] = float(np.median(medians(x, links)))
+        if active:
+            info['pair_residual_median_after'] = float(np.median(median_of(x, active)))
     cs = corrections(x)
     turn = [float(np.degrees(np.linalg.norm(Rotation.from_matrix(c.R).as_rotvec()))) for c in cs]
     info.update(scale_corrections=[round(c.scale, 4) for c in cs], rotation_corrections_deg=[round(a, 3) for a in turn])
     return cs, info
 
 
-def track(folder, database, frame_of_image, width, height, rounds=2):
+def track(folder, database, frame_of_image, width, height, rounds=2, gpu=False):
     """(frame ids, c2w after loop closure, c2w of the plain chain, info, VGGT's median focal length in pixels)."""
     windows = load_windows(folder)
     placed, spread = chain(windows)
@@ -363,13 +389,13 @@ def track(folder, database, frame_of_image, width, height, rounds=2):
     _, plain = frame_poses(windows, placed)
     scale = np.array([W / width, H / height])
     links, first = match_links(windows, placed, database, frame_of_image, scale)
-    corrections, solved = pose_graph(windows, placed, links)
+    corrections, solved = pose_graph(windows, placed, links, gpu=gpu)
     if rounds > 1 and first['used']:
         # Second round on the corrected chain: pairs the drifted chain put too far apart can now pass the distance check.
         placed = [(c.scale * s, c.R @ A, c.point(t)) for c, (s, A, t) in zip(corrections, placed)]
         links, counts = match_links(windows, placed, database, frame_of_image, scale)
-        corrections, info = pose_graph(windows, placed, links)
-        info.update(first_round=dict(match_pairs=first, **{k: solved[k] for k in ('pairs_dropped', 'scale_corrections')}))
+        corrections, info = pose_graph(windows, placed, links, gpu=gpu)
+        info.update(first_round=dict(match_pairs=first, **{k: solved[k] for k in ('pairs_dropped', 'scale_corrections', 'solves')}))
     else:
         counts, info = first, solved
     ids, closed = frame_poses(windows, placed, corrections)
@@ -403,7 +429,7 @@ def refine(c2w, names, database, images, out, sigma, focal, threads=4, iteration
     Returns (c2w, observations per frame, camera, rounds, points xyz, point colours, guard record or None).
     """
     import pycolmap as pc
-    from .options import ba_options, known_model, pipeline_options
+    from .options import ba_device, ba_options, known_model, pipeline_options
 
     data = dict(c2w_L=c2w, image_names=names)
     lookup = {name: i for i, name in enumerate(names)}
@@ -422,15 +448,15 @@ def refine(c2w, names, database, images, out, sigma, focal, threads=4, iteration
             )
             for im in rec.images.values()
         ]
-        options_ba = ba_options()
+        options_ba = ba_options(gpu)
         options_ba.refine_focal_length, options_ba.refine_extra_params = free_focal, True
         options_ba.ceres.solver_options.num_threads = threads
-        options_ba.ceres.use_gpu = gpu
         rounds = []
         for iteration, threshold in enumerate((16.0, 8.0, 4.0), 1):
             options_ba.ceres.solver_options.max_num_iterations = int(iterations[iteration - 1])
             options = pipeline_options()
             options.num_threads = options.mapper.num_threads = threads
+            options.ba_use_gpu = gpu  # triangulate_points runs a global BA of its own (COLMAP's retriangulation)
             tri = options.triangulation
             tri.merge_max_reproj_error = tri.complete_max_reproj_error = threshold
             angular = float(np.degrees(np.arctan(threshold / focal)))
@@ -465,9 +491,17 @@ def refine(c2w, names, database, images, out, sigma, focal, threads=4, iteration
                     triangulation_seconds=round(triangulation, 1),
                     adjustment_seconds=round(adjustment, 1),
                     solver=summary.brief_report(),
+                    device=ba_device(summary),
                 )
             )
             print(json.dumps(rounds[-1]), flush=True)
+            if gpu and rounds[-1]['device']['device'] != 'cuda' and iteration == 1:
+                why = (
+                    'COLMAP chose the iterative Schur solver (more images than its direct-solver limit), which has no '
+                    'GPU version' if rounds[-1]['device']['linear_solver'] == 'ITERATIVE_SCHUR'
+                    else "this pycolmap's Ceres has no CUDA solvers (recon/docs/INSTALL.md), or the GPU solve failed"
+                )
+                print(f"pose: BA asked for the GPU but ran on the CPU ({rounds[-1]['device']}): {why}", flush=True)
             shutil.rmtree(work)
         return rec, rounds
 
@@ -572,7 +606,7 @@ def reconstruct(data, manifest, out, settings, depth_settings):
     database, images, names, loops = match_features(manifest, out, options)
     seconds['features_and_matching'], start = time.perf_counter() - start, time.perf_counter()
     order = {name: int(frame) for name, frame in zip(names, ids)}
-    tracked_ids, tracked, chained, info, focal = track(windows, database, order.get, width, height)
+    tracked_ids, tracked, chained, info, focal = track(windows, database, order.get, width, height, gpu=bool(options['gpu']))
     seconds['chain_and_loops'], start = time.perf_counter() - start, time.perf_counter()
     if not np.array_equal(tracked_ids, ids):
         raise ValueError('Depth windows do not cover the prepared frames exactly once')
@@ -589,7 +623,7 @@ def reconstruct(data, manifest, out, settings, depth_settings):
     K, distortion = intrinsics(camera)
     turned = np.degrees(np.arccos(np.clip((np.einsum('nij,nij->n', adjusted[:, :3, :3], tracked[:, :3, :3]) - 1) / 2, -1, 1)))
     start = time.perf_counter()
-    new_K = undistort(manifest, names, images, K, distortion, (width, height), out)
+    new_K = undistort(manifest, names, images, K, distortion, (width, height), out, gpu=bool(options['gpu']))
     seconds['undistort'] = time.perf_counter() - start
     np.savez(out / 'track.npz', frame_ids=ids, c2w_chain=chained, c2w_loops=tracked, c2w_ba=adjusted, observations=observations)
     report = dict(
@@ -597,6 +631,17 @@ def reconstruct(data, manifest, out, settings, depth_settings):
         units='arbitrary',
         seconds={k: round(v, 1) for k, v in seconds.items()},
         threads=options['threads'],
+        devices=dict(  # where the heavy steps ran; the BA's per round in `rounds` (Ceres reports what it used)
+            sift='cuda' if options['gpu'] else 'cpu',
+            undistort='cuda' if options['gpu'] else 'cpu',
+            ba=sorted({r['device']['device'] for r in rounds}),  # observed: the explicit BA of each round
+            # COLMAP's retriangulation runs a global BA of its own, which reports nothing back: only the request is known
+            ba_inside_triangulation=(
+                'GPU requested; COLMAP considers it from 50 frames and only with a CUDA-enabled Ceres; device not observed'
+                if options['gpu'] else 'cpu'
+            ),
+            loop_closure=('cuda' if options['gpu'] else 'cpu') if info.get('solves') or (info.get('first_round') or {}).get('solves') else 'not run',
+        ),
         input_frames=len(ids),
         registered=len(ids),
         registration_rate=1.0,

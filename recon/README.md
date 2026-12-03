@@ -4,7 +4,7 @@
 
 ## 安装与运行
 
-在仓库根目录运行，Python ≥3.10；推理、XFeat、训练与评测需要 CUDA，缓存位姿/深度的融合可用 CPU。
+在仓库根目录运行，Python ≥3.10。默认各步能上 GPU 的都在 GPU 上（解码、SIFT、BA、回环、融合、训练），要 NVIDIA 显卡和 CUDA 版 pycolmap；pycolmap 不在依赖里，先按 [INSTALL.md](docs/INSTALL.md#gpu-feature-matching-and-bundle-adjustment) 装，纯 CPU 用 `.[colmap-cpu]` 并在配置里关掉各 `gpu` 开关。
 
 ```bash
 python -m pip install -e '.[core,test]'

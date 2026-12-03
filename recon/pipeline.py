@@ -293,7 +293,7 @@ def pose(cfg, out, root):
         refinement.mkdir()
         if (out / 'manifest.json').exists():
             manifest = load_json(out / 'manifest.json')
-        estimate(data, manifest, refinement, dict(settings, units=report['units']))
+        estimate(data, manifest, refinement, dict(settings, units=report['units'], gpu=cfg.get('sfm', {}).get('gpu', True)))
         with np.load(refinement / 'cameras.npz', allow_pickle=False) as z:
             data = dict(z)
         report['refinement'] = load_json(refinement / 'report.json')
@@ -374,17 +374,28 @@ def fuse(cfg, out, root):
             frame_scales[row] *= f
         depths.flush()
         extra = dict(revisit_log_scale=corrections)
-    xyz, rgb, info = colored_cloud(train_ids, poses[train], Kd, depth_train, good_train, paths, max_points=cap)
-    if len(xyz) < 4:
-        raise ValueError('Insufficient fused points')
-    np.savez(out / 'initial.npz', points=xyz.astype(np.float32), colors=rgb.astype(np.float32))
-    # A second cloud for the Gaussians to start from: complete rather than accurate (recon_core.fusion docstring).
+    # fusion.gpu (on by default): the multiview check on the GPU, frames decoded once in threads (recon/fusion/gpu.py)
     start_cap = int(cfg.get('fusion', {}).get('init_max_points', cap))
     if not 4 <= start_cap <= 5000000:
         raise ValueError('fusion.init_max_points must be 4..5000000')
-    start, start_rgb, start_info = gaussian_init_cloud(
-        train_ids, poses[train], Kd, depth_train, loose[train], paths, max_points=start_cap
-    )
+    gpu = {}
+    if cfg.get('fusion', {}).get('gpu', True):
+        from .fusion.gpu import FramePoints, ImageReader
+
+        gpu['points_of'] = FramePoints()  # fails before any decoding starts when there is no CUDA device
+        gpu['image_of'] = ImageReader([paths[str(f)] for f in train_ids], *depth_train.shape[1:])
+    try:
+        xyz, rgb, info = colored_cloud(train_ids, poses[train], Kd, depth_train, good_train, paths, max_points=cap, **gpu)
+        if len(xyz) < 4:
+            raise ValueError('Insufficient fused points')
+        np.savez(out / 'initial.npz', points=xyz.astype(np.float32), colors=rgb.astype(np.float32))
+        # A second cloud for the Gaussians to start from: complete rather than accurate (recon_core.fusion docstring).
+        start, start_rgb, start_info = gaussian_init_cloud(
+            train_ids, poses[train], Kd, depth_train, loose[train], paths, max_points=start_cap, **gpu
+        )
+    finally:
+        if gpu:
+            gpu['image_of'].close()
     if len(start) < 4:
         raise ValueError('Insufficient points to initialize Gaussians')
     np.savez(out / 'gaussian_init.npz', points=start.astype(np.float32), colors=start_rgb.astype(np.float32))
@@ -405,6 +416,27 @@ def fuse(cfg, out, root):
             **({} if revisit is None else dict(revisit=revisit)),
         ),
     )
+
+
+def wal_size(path):
+    """Size of an SQLite WAL file; 0 when there is none (it may vanish when its last reader closes)."""
+    try:
+        return path.stat().st_size
+    except FileNotFoundError:
+        return 0
+
+
+def settle_sqlite(path):
+    """Checkpoint a WAL-mode SQLite database into its main file and truncate the WAL; True when that succeeded
+    (False: a reader still holds an older snapshot, so the WAL could not be emptied)."""
+    import sqlite3
+
+    con = sqlite3.connect(path)
+    try:
+        busy = con.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0]
+    finally:
+        con.close()
+    return busy == 0
 
 
 def load_cameras(root):
@@ -543,11 +575,11 @@ def timings(path):
             out['stages'][stage] = load_json(root / stage / 'complete.json').get('seconds')
     if (root / 'pose/report.json').is_file():
         report = load_json(root / 'pose/report.json')
-        for key, name in (('seconds', 'pose_steps'), ('matching_seconds', 'matching'), ('threads', 'threads')):
+        for key, name in (('seconds', 'pose_steps'), ('matching_seconds', 'matching'), ('threads', 'threads'), ('devices', 'devices')):
             if report.get(key) is not None:
                 out[name] = report[key]
         rounds = [
-            dict(threshold_px=r['threshold_px'], triangulation=r.get('triangulation_seconds'), adjustment=r.get('adjustment_seconds'), solver=r.get('solver'))
+            dict(threshold_px=r['threshold_px'], triangulation=r.get('triangulation_seconds'), adjustment=r.get('adjustment_seconds'), solver=r.get('solver'), device=r.get('device'))
             for r in report.get('rounds', [])
             if 'adjustment_seconds' in r
         ]
@@ -591,7 +623,9 @@ def run(cfg, through='export', only=None):
         marker = out / 'complete.json'
         if marker.exists():
             record = load_json(marker)
-            if all((out / p).is_file() and digest(out / p) == sha for p, sha in record['outputs'].items()):
+            # A database whose WAL holds writes is not the recorded one, whatever its main file says.
+            written = [p for p in record['outputs'] if p.endswith('.db') and wal_size(out / (p + '-wal'))]
+            if not written and all((out / p).is_file() and digest(out / p) == sha for p, sha in record['outputs'].items()):
                 print(f'{stage}: cached', flush=True)
                 if stage == through or only:
                     break
@@ -605,7 +639,14 @@ def run(cfg, through='export', only=None):
         start = time.perf_counter()
         functions[stage](cfg, out, root)
         seconds = round(time.perf_counter() - start, 1)
-        outputs = {str(p.relative_to(out)): digest(p) for p in sorted(out.rglob('*')) if p.is_file()}
+        # SQLite keeps recent writes in a -wal file next to the database, and any later connection that closes
+        # removes it: write the WAL into the database first, then record the database alone (the WAL only when it
+        # could not be emptied, so that the record still covers everything written).
+        for database in sorted(out.rglob('*.db')):
+            if not settle_sqlite(database):
+                raise RuntimeError(f'Could not write the WAL of {database} into it (another process holds the database); rerun the stage')
+        transient = lambda p: p.name.endswith('.db-shm') or (p.name.endswith('.db-wal') and wal_size(p) == 0)
+        outputs = {str(p.relative_to(out)): digest(p) for p in sorted(out.rglob('*')) if p.is_file() and not transient(p)}
         dump(marker, dict(fingerprint=key, outputs=outputs, seconds=seconds))
         print(f'{stage}: done in {seconds:.0f} s', flush=True)
         if stage == through or only:

@@ -28,7 +28,7 @@ SETTINGS = dict(
     peak_threshold=0.0,
     min_model_size=10,
     min_registration_rate=0.99,
-    gpu=False,
+    gpu=True,
 )
 
 
@@ -134,7 +134,8 @@ def match_features(manifest, out, options):
 
     threads, gpu = options['threads'], bool(options['gpu'])
     if gpu and not pc.has_cuda:
-        raise RuntimeError('sfm.gpu needs a CUDA build of pycolmap (the pycolmap-cuda12 package)')
+        raise RuntimeError('sfm.gpu (on by default) needs a CUDA build of pycolmap: replace the installed pycolmap with one '
+                           '(recon/docs/INSTALL.md), or set sfm.gpu: false')
     device = pc.Device.cuda if gpu else pc.Device.cpu
     images = out / 'images'
     images.mkdir()
@@ -195,25 +196,66 @@ def match_features(manifest, out, options):
     return database, images, names, loops
 
 
-def undistort(manifest, names, images, K, distortion, size, out):
-    """Write the frames undistorted (OpenCV, alpha 0, same size) to OUT/undistorted and OUT/manifest.json; returns new K."""
+def undistort(manifest, names, images, K, distortion, size, out, gpu=False):
+    """Write the frames undistorted (OpenCV model, alpha 0, same size) to OUT/undistorted as PNG and OUT/manifest.json;
+    returns new K.
+
+    `gpu` (sfm.gpu): the resampling runs on the GPU, bilinear grid_sample with OpenCV's map and zeros outside the
+    source, as cv2.remap with INTER_LINEAR (on the same input: 0.08 grey levels apart on average, at most 2; OpenCV
+    interpolates in 1/32-pixel steps, grid_sample is the closer of the two to exact bilinear interpolation). Decoding
+    stays with libjpeg on CPU threads: nvJPEG decodes further from the original image (measured 2026-12-03 on a phone
+    frame re-encoded at quality 95: 50.5 dB against 58.8 dB). PNG encoding has no GPU version. Without `gpu`, cv2.remap.
+    """
     import cv2
 
     new_K, _ = cv2.getOptimalNewCameraMatrix(K, distortion, size, 0, size)
     mx, my = cv2.initUndistortRectifyMap(K, distortion, None, new_K, size, cv2.CV_32FC1)
     undistorted = out / 'undistorted'
     undistorted.mkdir()
-    for i, name in enumerate(names):
+
+    def read(name):
         source = cv2.imread(str(images / name))
         if source is None or source.shape[:2] != (size[1], size[0]):
             raise RuntimeError(f'Bad frame {name}: expected {size[0]}x{size[1]}')
-        target = undistorted / f'{Path(name).stem}.png'
-        if not cv2.imwrite(str(target), cv2.remap(source, mx, my, cv2.INTER_LINEAR)):
+        return source
+
+    def write(target, image):
+        if not cv2.imwrite(str(target), image):
             raise OSError(target)
+
+    targets = [undistorted / f'{Path(name).stem}.png' for name in names]
+    if not gpu:
+        for name, target in zip(names, targets):
+            write(target, cv2.remap(read(name), mx, my, cv2.INTER_LINEAR))
+    else:
+        from collections import deque
+        from concurrent.futures import ThreadPoolExecutor
+
+        import torch
+
+        if not torch.cuda.is_available():
+            raise RuntimeError('sfm.gpu (on by default) undistorts on the GPU, but torch sees no CUDA device')
+        width, height = size
+        grid = torch.from_numpy(np.stack([mx / (width - 1) * 2 - 1, my / (height - 1) * 2 - 1], -1)).cuda()[None]
+        ahead = 16  # frames decoded ahead and PNGs being written: at most this many of each in memory
+        with ThreadPoolExecutor(8) as pool, torch.no_grad():
+            decoded = deque(pool.submit(read, name) for name in names[:ahead])
+            writing = deque()
+            for i, target in enumerate(targets):
+                source = decoded.popleft().result()
+                if i + ahead < len(names):
+                    decoded.append(pool.submit(read, names[i + ahead]))
+                image = torch.from_numpy(source).cuda().permute(2, 0, 1)[None].float()
+                sampled = torch.nn.functional.grid_sample(image, grid, mode='bilinear', padding_mode='zeros', align_corners=True)
+                writing.append(pool.submit(write, target, sampled[0].round().clamp(0, 255).to(torch.uint8).permute(1, 2, 0).cpu().numpy()))
+                while len(writing) > ahead:
+                    writing.popleft().result()
+            for job in writing:
+                job.result()
+    for i, target in enumerate(targets):
         manifest['frames'][i]['path'] = str(target.resolve())
     dump(out / 'manifest.json', manifest)
     return new_K
-
 
 def reconstruct(data, manifest, out, settings):
     """Run incremental SfM on the prepared frames; return (cameras, report) and write the undistorted manifest."""
@@ -248,7 +290,7 @@ def reconstruct(data, manifest, out, settings):
             ba_refine_focal_length=True,
             ba_refine_principal_point=True,
             ba_refine_extra_params=True,
-            ba_use_gpu=False,
+            ba_use_gpu=bool(options['gpu']),
         ),
     )
     counts = {str(k): int(v.num_reg_images()) for k, v in models.items()}
@@ -292,7 +334,7 @@ def reconstruct(data, manifest, out, settings):
     c2w = np.tile(np.eye(4), (n, 1, 1))
     for i, name in enumerate(names):
         c2w[i, :3] = lookup[name].cam_from_world().inverse().matrix()
-    new_K = undistort(manifest, names, images, K, distortion, size, out)
+    new_K = undistort(manifest, names, images, K, distortion, size, out, gpu=bool(options['gpu']))
     report.update(
         original_K=K.tolist(),
         distortion=distortion.tolist(),

@@ -13,7 +13,7 @@ import numpy as np
 import json
 import time
 from recon.io.common import dump
-from .options import known_model, pipeline_options, ba_options
+from .options import known_model, pipeline_options, ba_options, ba_device
 
 
 def refine_rotations(rec, prior_cw, sigma_rad):
@@ -54,7 +54,7 @@ def refine_rotations(rec, prior_cw, sigma_rad):
     return changes
 
 
-def build(data, database, images, out, sigma=0.05, rotation_sigma_deg=None):
+def build(data, database, images, out, sigma=0.05, rotation_sigma_deg=None, gpu=True):
     import pycolmap as pc
     from scipy.spatial.transform import Rotation
 
@@ -78,7 +78,7 @@ def build(data, database, images, out, sigma=0.05, rotation_sigma_deg=None):
     ]
     prior_cw = {im.image_id: data['c2w_L'][lookup[im.name], :3, :3].T for im in rec.images.values()}
     prior_options = pc.PosePriorBundleAdjustmentOptions()
-    options_ba = ba_options()
+    options_ba = ba_options(gpu)
     if rotation_sigma_deg is not None:
         options_ba.constant_rig_from_world_rotation = True
         options_ba.ceres.loss_function_type = pc.LossFunctionType.CAUCHY
@@ -98,6 +98,7 @@ def build(data, database, images, out, sigma=0.05, rotation_sigma_deg=None):
     rounds = []
     for iteration, threshold in enumerate((16.0, 8.0, 4.0), 1):
         options = pipeline_options()
+        options.ba_use_gpu = gpu  # triangulate_points runs a global BA of its own (COLMAP's retriangulation)
         tri = options.triangulation
         tri.merge_max_reproj_error = tri.complete_max_reproj_error = threshold
         angular = float(np.degrees(np.arctan(threshold / np.mean([data['K_L'][0, 0, 0], data['K_L'][0, 1, 1]]))))
@@ -157,6 +158,7 @@ def build(data, database, images, out, sigma=0.05, rotation_sigma_deg=None):
             rotation_deg_median_p90=np.percentile(angles, [50, 90]).tolist(),
             rotation_step_deg_median_p90_max=None if turned is None else [*np.percentile(turned, [50, 90]), turned.max()],
             prior_ba_summary=summary.brief_report(),
+            prior_ba_device=ba_device(summary),
             prior_ba_termination=str(summary.termination_type),
             prior_ba_residuals=summary.num_residuals,
             prior_ba_solution_usable=summary.is_solution_usable(),

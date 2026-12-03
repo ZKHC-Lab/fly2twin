@@ -201,24 +201,27 @@ def cloud_from_frames(points, colors, max_points):
     return adaptive_cloud(*voxel_down_sample(join(points), join(colors), VOXEL_M), max_points)
 
 
-def colored_cloud(ids, poses, K, depth, good, image_paths, max_points=1000000):
+def colored_cloud(ids, poses, K, depth, good, image_paths, max_points=1000000, points_of=None, image_of=None):
     """Fused metric cloud of frames ``ids``.
 
     ``poses`` camera-to-world (N, 4, 4); ``K`` intrinsics at the depth
     resolution (N, 3, 3); ``depth`` metric (N, H, W), may be a read-only mmap;
     ``good`` boolean masks (N, H, W); ``image_paths`` maps str(frame id) to RGB,
     read one frame at a time. ``max_points`` 0 keeps the 2 cm cloud.
+    ``points_of`` and ``image_of`` replace ``frame_points`` and ``frame_image``
+    (same arguments and results; the offline pipeline passes GPU versions).
     Returns (xyz, rgb in [0, 1], info dict with voxel_m, points_2cm, points).
     """
     if max_points < 0:
         raise ValueError("max_points must be nonnegative (zero disables adaptation)")
+    points_of, image_of = points_of or frame_points, image_of or frame_image
     H, W = depth.shape[1:]
     neighbors = partners(poses)
     points, colors = [], []
     for i, frame in enumerate(ids):
-        xyz, keep = frame_points(i, poses, K, depth, good, neighbors)
+        xyz, keep = points_of(i, poses, K, depth, good, neighbors)
         points.append(xyz)
-        colors.append(frame_colors(frame_image(image_paths[str(frame)], H, W), keep))
+        colors.append(frame_colors(image_of(image_paths[str(frame)], H, W), keep))
     return cloud_from_frames(points, colors, max_points)
 
 
@@ -305,19 +308,20 @@ def footprint_cloud(points, colors, sizes, max_points):
     return xyz, rgb, dict(footprint_factor=factor, footprint_base=base, candidates=len(points), points=len(xyz))
 
 
-def gaussian_init_cloud(ids, poses, K, depth, good, image_paths, max_points=1000000):
+def gaussian_init_cloud(ids, poses, K, depth, good, image_paths, max_points=1000000, points_of=None, image_of=None):
     """Cloud to initialize Gaussians from: complete rather than accurate (see the module docstring).
 
     Arguments as ``colored_cloud``; ``good`` are the masks of ``confidence_mask(..., INIT_CONFIDENCE_PERCENTILE)``.
     Returns (xyz, rgb in [0, 1], info dict with footprint_factor, footprint_base, candidates, points).
     """
+    points_of, image_of = points_of or frame_points, image_of or frame_image
     H, W = depth.shape[1:]
     neighbors = partners(poses)
     points, colors, sizes = [], [], []
     for i, frame in enumerate(ids):
-        xyz, keep = frame_points(i, poses, K, depth, good, neighbors, depth_range=None)
+        xyz, keep = points_of(i, poses, K, depth, good, neighbors, depth_range=None)
         points.append(xyz.astype(np.float32))
-        colors.append(frame_image(image_paths[str(frame)], H, W)[keep][:, ::-1])  # uint8 RGB until averaged
+        colors.append(image_of(image_paths[str(frame)], H, W)[keep][:, ::-1])  # uint8 RGB until averaged
         sizes.append((np.asarray(depth[i])[::STRIDE, ::STRIDE][keep] * (STRIDE / K[i, 0, 0])).astype(np.float32))
     if not points or not sum(map(len, points)):
         return np.empty((0, 3)), np.empty((0, 3)), dict(footprint_factor=1.0, footprint_base=1.0, candidates=0, points=0)

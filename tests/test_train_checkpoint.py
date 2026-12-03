@@ -11,6 +11,7 @@ pytest.importorskip('cv2')
 pytest.importorskip('pycolmap')
 if not torch.cuda.is_available():
     pytest.skip('CUDA required for Gaussian training', allow_module_level=True)
+pytestmark = pytest.mark.gpu  # training runs on the GPU: the gate's GPU line, where a skip fails
 
 
 def test_train_stage_resumes_from_its_checkpoint(tmp_path, monkeypatch):
@@ -59,4 +60,35 @@ def test_train_stage_resumes_from_its_checkpoint(tmp_path, monkeypatch):
     last = json.loads((whole / 'train/progress.json').read_text())  # the last row written, step 500
     again = json.loads((resumed / 'train/progress.json').read_text())
     assert last['step'] == again['step'] == 500
-    assert abs(last['rgb_loss'] - again['rgb_loss']) < 0.1 * last['rgb_loss']
+    # One step's loss of two GPU runs that differ only in summation order: measured 2026-12-03 over 6 pairs of runs,
+    # 0.2-10.4% apart (the whole run's own loss at step 500 ranged 0.027-0.032 between runs). 10% failed once in 6.
+    assert abs(last['rgb_loss'] - again['rgb_loss']) < 0.25 * last['rgb_loss']
+
+
+def test_frames_cached_on_the_gpu_are_the_loaders(tmp_path, monkeypatch):
+    """train.gpu_cache_gb: from the second epoch the frames and depth priors come from the GPU, unchanged."""
+    import phone_scene
+    import recon.depth.backends as backends
+    import recon.gaussian.train as training
+    from recon.pipeline import run
+
+    video = phone_scene.write_video(tmp_path)
+    cache = phone_scene.write_depth_cache(tmp_path / 'depth')
+    monkeypatch.setattr(backends, 'infer_windows', lambda manifest, settings, folder: phone_scene.write_depth_cache(folder))
+    seen = []
+    l1 = training.F.l1_loss
+    monkeypatch.setattr(training.F, 'l1_loss', lambda rgb, target: seen.append(('rgb', float(target.double().sum()))) or l1(rgb, target))
+    losses = {k: (lambda f: lambda r, d, m: seen.append(('depth', float(d[m].double().sum()))) or f(r, d, m))(f) for k, f in training.DEPTH_LOSSES.items()}
+    monkeypatch.setattr(training, 'DEPTH_LOSSES', losses)
+    runs = {}
+    for name, gb in (('off', 0), ('on', 1)):
+        cfg = phone_scene.config(tmp_path, video, cache)
+        cfg['output'] = str(tmp_path / name)
+        cfg['train'].update(steps=120, checkpoint_every=0, loader_workers=2, gpu_cache_gb=gb)
+        seen.clear()
+        root = run(cfg, through='train')
+        runs[name] = list(seen)
+        stats = json.loads((root / 'train/train_stats.json').read_text())
+        assert stats['gpu_cache_gb'] == gb and (stats['gpu_cached_frames'] > 0) == (gb > 0)
+        assert 'gpu_cache_gb' not in json.dumps(json.loads((root / 'train/config.json').read_text()))  # not part of resume
+    assert len(runs['on']) >= 120 and runs['on'] == runs['off']

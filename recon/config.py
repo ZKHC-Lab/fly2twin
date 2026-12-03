@@ -36,6 +36,7 @@ KEYS = _keys(
         'sfm_multiple',
         'motion_step',
         'max_frames',
+        'gpu',
     ),
     sfm=_keys(
         'camera_model',
@@ -67,7 +68,7 @@ KEYS = _keys(
     keyframes=_keys('enabled', 'translation_m', 'rotation_deg', 'max_gap_s', 'trim_static'),
     split=_keys('mode', 'exclude_blur'),
     depth=_keys('weights', 'cache', 'omega_source', 'resolution', 'first_window', 'new_frames', 'overlap'),
-    fusion=_keys('max_points', 'init_max_points', 'revisit'),
+    fusion=_keys('max_points', 'init_max_points', 'revisit', 'gpu'),
     train=_keys(
         'seed',
         'resolution',
@@ -87,6 +88,7 @@ KEYS = _keys(
         'max_width',
         'image_cache_frames',
         'loader_workers',
+        'gpu_cache_gb',
         'init_cloud',
         'checkpoint_every',
     ),
@@ -151,6 +153,11 @@ def validate(cfg):
         errors.append('pose.rotation_sigma_deg must be positive (omit it to leave rotations free)')
     if cfg.get('train', {}).get('depth_loss', 'log') not in ('log', 'pearson'):
         errors.append('train.depth_loss must be log or pearson')
+    if not isinstance(cfg.get('fusion', {}).get('gpu', True), bool):
+        errors.append('fusion.gpu must be true or false')
+    cache = cfg.get('train', {}).get('gpu_cache_gb')
+    if cache is not None and (isinstance(cache, bool) or not isinstance(cache, (int, float)) or not 0 <= cache < float('inf')):
+        errors.append('train.gpu_cache_gb must be a finite number of GB, at least 0 (unset: 40% of the card less 4 GB)')
     every = cfg.get('train', {}).get('checkpoint_every', 10000)
     if isinstance(every, bool) or not isinstance(every, int) or every < 0:
         errors.append('train.checkpoint_every must be a whole number of steps (0: no checkpoints)')
