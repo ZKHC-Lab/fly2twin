@@ -39,7 +39,20 @@ export async function loadSceneContract(url) {
   });
   if (!views.length) throw Error('No training views in capture corridor');
   const model = new URL(scene.preferred_model.path, absolute).href;
-  const first = scene.capture_cameras.find(c=>trained.has(c.frame_id));
+  // capture_cameras is optional for older/minimal manifests. Real exports carry
+  // K and resolution; a record without them must not be presented as calibrated.
+  const captureCameras = Array.isArray(scene.capture_cameras) ? scene.capture_cameras : [];
+  const usableCalibration = (record) => {
+    const K = record?.K, resolution = record?.resolution;
+    return Array.isArray(K) && K.length === 3 &&
+      K.every(row => Array.isArray(row) && row.length === 3 && row.every(Number.isFinite)) &&
+      K[0][0] > 0 && K[1][1] > 0 &&
+      Array.isArray(resolution) && resolution.length === 2 &&
+      resolution.every(v => Number.isFinite(v) && v > 0);
+  };
+  const first = captureCameras.find(c=>trained.has(c.frame_id)) ?? null;
+  const calibrated = usableCalibration(first) ? first : null;
+  const viewFrameIds = corridor.frame_ids.filter(id => trained.has(id));
   // Optional world_up for sources that are not Z-up (e.g. image-only SfM): rotate it onto the viewer's +Y.
   const up = scene.world_up ?? scene.coordinates?.world_up ?? [0, 0, 1];
   const rotation = (up[0] === 0 && up[1] === 0 && up[2] > 0) ? null
@@ -69,7 +82,11 @@ export async function loadSceneContract(url) {
     initial, speed:.3, gsStrict:true,
     corridorRadius:corridor.recommended_max_distance,
     angleLimitDeg:corridor.recommended_max_angle_deg,
-    captureCalibration:first,
+    captureCalibration:calibrated ?? undefined,
+    captureCalibrationStatus: calibrated ? 'calibrated' : first ? 'missing-K' : 'missing-camera',
+    captureCameras,
+    viewFrameIds,
+    manifestUrl:absolute.href,
     trajectoryData:{path:views, coverage:views.map(v=>v.position),coverageViews:views,fps:30},
     navigationData:{bounds:{min:box.min.toArray(),max:box.max.toArray()},
       occupied:[], origin:box.min.toArray(),dims:[1,1,1],cellSize:.15},

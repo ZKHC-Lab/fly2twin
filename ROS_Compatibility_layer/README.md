@@ -2,7 +2,7 @@
 
 ROS1 Noetic / catkin 工作空间，无人机机载端的连续重建：相机采集（按时间均匀取样，可选运动关键帧） → 快照封存 → 分窗 VGGT-Omega 推理 → 后台放置与尺度求解 → 增量多视融合点云 → Web 查看。落地后可手动导出交付包；全局 BA 只有手动入口，没有启动文件调用。
 
-当前主线用逐帧位姿放置（`g4_placement: frame_pose`）：每帧按里程计给出的相机位姿放置，VGGT 提供深度，后台求尺度。尺度默认每窗一个（模板 `g4_frame_scales: false`）；NX 台架和 bag 回放配置开了逐帧尺度（`g4_frame_scales: true`）。每窗帧数：NX 台架 16，bag 回放 40，都与上一窗共享 5 帧；推理长边 384。配置见[机载融合、交付包与落地全局 BA](src/drone3d_reconstruction_core/docs/ONBOARD_V1.md)。
+当前主线用逐帧位姿放置（`g4_placement: frame_pose`）：每帧按里程计给出的相机位姿放置，VGGT 提供深度，后台求尺度。尺度默认每窗一个（模板 `g4_frame_scales: false`）；NX 台架和 bag 回放配置开了逐帧尺度（`g4_frame_scales: true`）。每窗帧数：NX 台架和 bag 回放都是 40，与上一窗共享 5 帧；推理长边 384。配置见[机载融合、交付包与落地全局 BA](src/drone3d_reconstruction_core/docs/ONBOARD_V1.md)。
 
 逐帧位姿放置是唯一的放置方式；早期的图配准（每窗一个 Sim(3)）和长窗分组已删除，代码可从提交 `f0c0aa3` 恢复。后台完成求解后原子更新历史窗口。
 
@@ -11,7 +11,7 @@ ROS1 Noetic / catkin 工作空间，无人机机载端的连续重建：相机�
 - `src/drone3d_reconstruction_msgs/`：Capture、Reconstruct Action 与管线/会话控制服务。
 - `src/drone3d_reconstruction_core/`：采集、worker 管理、资源准入、结果校验和会话调度。
 - [配置模板](src/drone3d_reconstruction_core/config/)：采集、重建、管线、连续会话 YAML。
-- NX 台架工具 `tools/nx_bench/`：台架配置、基准测试、监控与同步脚本（只适用于内部台架，开源导出不包含）。
+- NX 台架工具在仓库根目录的 `tools/nx_bench/`：台架配置、基准测试、监控与同步脚本（只适用于内部台架，开源导出不包含）。
 
 ## 文档
 
@@ -72,7 +72,7 @@ bash src/drone3d_reconstruction_core/scripts/continuous_production.sh \
 
 ## 工具
 
-- `bash tools/nx_bench/bench/run100.sh --help`：参数化基准测试，支持 `--dry-run`（内部台架工具，开源导出不包含）。
+- 在仓库根目录执行 `bash tools/nx_bench/bench/run100.sh --help`：参数化基准测试，支持 `--dry-run`（内部台架工具，开源导出不包含）。
 - 安装：在上述构建与测试通过后执行 `catkin_make install`，新终端加载 `install/setup.bash`。
 
 ## 模式与限制

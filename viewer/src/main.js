@@ -5,11 +5,34 @@ import { PointPass } from "./point-pass.js";
 import { CaptureRail } from "./capture-rail.js";
 import { loadDroneModel } from "./drone-model.js";
 import { Navigation } from "./navigation.js";
+import { cameraIsActive, hasNavigationInput } from "./motion.js";
+import {
+  calibrationMatrix,
+  cloneProjection,
+  installStudioPort,
+  letterboxViewport,
+  MAX_DISTANCE,
+  MIN_DISTANCE,
+  PAN_FRACTION_PER_PIXEL,
+  panOffset,
+  parsePose,
+  poseFromCamera,
+  poseFromPositionQuaternion,
+  poseQuaternion,
+  ROTATE_RADIANS_PER_PIXEL,
+  rotateVectorAround,
+  zoomFactor,
+} from "./studio-port.js";
 const $ = (id) => document.getElementById(id),
   V = (a) => new THREE.Vector3(...a),
   keys = new Set();
 const params = new URLSearchParams(location.search),
-  capture = params.has("capture");
+  capture = params.has("capture"),
+  embed = params.has("embed");
+// The workbench may show a reference viewport next to a working one; an
+// automatic downgrade in either iframe must not change the other's quality.
+let qualityLocked = embed || capture || params.has("lockQuality");
+if (embed) document.body.classList.add("embed");
 if (params.has('noBackdrop')) {
   const css = document.createElement('style'); css.textContent = '* {backdrop-filter:none !important}'; document.head.append(css);
 }
@@ -17,7 +40,9 @@ const renderer = new THREE.WebGLRenderer({
   antialias: false,
   powerPreference: "high-performance",
   alpha: true,
-  preserveDrawingBuffer: capture,
+  // Embed/screenshot consumers read the canvas pixels; without this the buffer
+  // may be cleared before the parent draws it, showing a different frame.
+  preserveDrawingBuffer: capture || embed,
 });
 const gl = renderer.getContext();
 const gpuInfo = gl.getExtension("WEBGL_debug_renderer_info");
@@ -35,6 +60,12 @@ let drawingScale = 1, renderLoopRunning = true, idleSettled = false, lastMotionA
 let lastScaleChange = 0, currentFrameMs = 16.7, idlePaintTimer = null;
 let slowScaleFrames = 0, fastScaleMs = 0, lastResizeAt = -Infinity, resizeCount = 0, resizeWallMs = 0;
 let minResizeIntervalMs = Infinity, resizeTimer = null, viewportWidth = innerWidth, viewportHeight = innerHeight;
+// Studio bridge state: a projection supplied through setCamera overrides the
+// scene calibration, and a detached camera is never clamped or snapped.
+let cameraProjectionOverride = null, letterboxActive = false, cameraDetached = false;
+let studioFocusDistance = 1, loadError = null, phase = "boot";
+let cameraChangePending = false, cameraChangeKind = "camera";
+let studioCameraPending = false, lastStudioCameraAt = 0;
 function noteResize(start) {
   if (Number.isFinite(lastResizeAt)) minResizeIntervalMs = Math.min(minResizeIntervalMs, start - lastResizeAt);
   lastResizeAt = start; resizeCount++; resizeWallMs += performance.now() - start;
@@ -70,7 +101,17 @@ const pointPass = new PointPass(renderer);
 function renderScene() {
   if (ready) {
     const now = performance.now();
-    const moving = flight || cruise || tween || openingRail !== null || camera.position.distanceToSquared(paintedPosition) > 1e-10 || 1 - Math.abs(camera.quaternion.dot(paintedQuaternion)) > 1e-10;
+    const moved = camera.position.distanceToSquared(paintedPosition) > 1e-10 ||
+      1 - Math.abs(camera.quaternion.dot(paintedQuaternion)) > 1e-10;
+    const moving = cameraIsActive({
+      keys,
+      velocityLengthSq: velocity.lengthSq(),
+      flight,
+      cruise,
+      tween: Boolean(tween),
+      openingRail,
+      moved,
+    });
     if (moving) {
       wakeRender(); idleSettled = false; lastMotionAt = now;
       if (!params.has('fixedResolution')) {
@@ -172,6 +213,36 @@ drone.scale.setScalar(1);
 drone.visible = false;
 const rotors = [];
 let droneModelStatus = {loaded: false};
+// One model per scene: a scene's droneModel URL is relative to its own
+// manifest, so reusing configs[0]'s GLB for every scene was wrong.
+const droneModels = new Map();
+let activeDroneKey = null, droneModelGroup = null;
+async function ensureDroneModel(i) {
+  const sceneConfig = configs?.[i];
+  if (!sceneConfig) return;
+  if (activeDroneKey === sceneConfig.id) return;
+  let entry = droneModels.get(sceneConfig.id);
+  if (!entry) {
+    try {
+      entry = await loadDroneModel(sceneConfig.sceneContract?.droneModel, sceneConfig.manifestUrl ?? location.href);
+    } catch (error) {
+      // A broken GLB must not take the whole scene down.
+      console.warn("Drone model failed; using the built-in quadrotor", error);
+      entry = await loadDroneModel({}, location.href);
+      entry.status = { ...entry.status, error: String(error?.message ?? error) };
+    }
+    droneModels.set(sceneConfig.id, entry);
+  }
+  // Another scene may have started loading while this GLB was in flight.
+  if (configs[index]?.id !== sceneConfig.id) return;
+  if (droneModelGroup) tilt.remove(droneModelGroup);
+  droneModelGroup = entry.group;
+  tilt.add(droneModelGroup);
+  rotors.length = 0;
+  rotors.push(...entry.rotors);
+  droneModelStatus = entry.status;
+  activeDroneKey = sceneConfig.id;
+}
 const contact = new THREE.Mesh(
   new THREE.PlaneGeometry(0.7, 0.7),
   new THREE.ShaderMaterial({
@@ -222,27 +293,66 @@ function angles(q) {
 function strictGS() {
   return config?.gsStrict && activeType === "splat";
 }
+// Legacy manifests may carry a normalized principal point without full K. Turn
+// it into the calibrated representation so the pose bridge never loses it.
+function principalPointProjection(principalPoint) {
+  const size = renderer.getDrawingBufferSize(new THREE.Vector2());
+  const width = size.x, height = size.y;
+  const focal = (0.5 * height) / Math.tan(THREE.MathUtils.degToRad(config?.fov ?? camera.fov) / 2);
+  return {
+    kind: "calibrated",
+    K: [
+      [focal, 0, principalPoint[0] * width - 0.5],
+      [0, focal, principalPoint[1] * height - 0.5],
+      [0, 0, 1],
+    ],
+    resolution: [width, height],
+  };
+}
+function currentProjection() {
+  if (activeType === "splat") {
+    if (cameraProjectionOverride) return cloneProjection(cameraProjectionOverride);
+    if (config?.captureCalibration) {
+      const { K, resolution } = config.captureCalibration;
+      return { kind: "calibrated", K: K.map((row) => row.slice()), resolution: resolution.slice() };
+    }
+    if (config?.principalPoint) return principalPointProjection(config.principalPoint);
+  }
+  return { kind: "perspective", fovY: activeType === "points" ? 58 : (config?.fov ?? 58) };
+}
 function projectCamera() {
-  if (activeType === 'splat' && config?.captureCalibration) {
-    const {K, resolution:[w,h]} = config.captureCalibration;
-    const n=camera.near, f=camera.far;
-    camera.projectionMatrix.makePerspective(
-      (-.5-K[0][2])/K[0][0]*n, (w-.5-K[0][2])/K[0][0]*n,
-      (K[1][2]+.5)/K[1][1]*n, -(h-.5-K[1][2])/K[1][1]*n,n,f);
-    camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
-    const fit=Math.min(innerWidth/w,innerHeight/h), vw=Math.round(w*fit),vh=Math.round(h*fit);
-    renderer.setSize(vw,vh,false);
-    Object.assign(renderer.domElement.style,{position:'absolute',width:`${vw}px`,height:`${vh}px`,
-      left:`${(innerWidth-vw)/2}px`,top:`${(innerHeight-vh)/2}px`});
+  const projection = currentProjection();
+  if (projection.kind === "calibrated") {
+    const matrix = calibrationMatrix(projection.K, projection.resolution, camera.near, camera.far);
+    camera.projectionMatrix.copy(matrix);
+    camera.projectionMatrixInverse.copy(matrix).invert();
+    const box = letterboxViewport(projection.resolution, innerWidth, innerHeight);
+    renderer.setSize(box.width, box.height, false);
+    Object.assign(renderer.domElement.style, {
+      position: "absolute",
+      width: `${box.width}px`,
+      height: `${box.height}px`,
+      left: `${box.left}px`,
+      top: `${box.top}px`,
+    });
+    letterboxActive = true;
     return;
   }
-  camera.fov = activeType === "points" ? 58 : (config?.fov ?? 58);
-  camera.updateProjectionMatrix();
-  if (activeType === "splat" && config?.principalPoint) {
-    camera.projectionMatrix.elements[8] = 1 - 2 * config.principalPoint[0];
-    camera.projectionMatrix.elements[9] = 2 * config.principalPoint[1] - 1;
-    camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+  if (letterboxActive) {
+    letterboxActive = false;
+    Object.assign(renderer.domElement.style, {
+      position: "absolute", width: "100%", height: "100%", left: "0", top: "0",
+    });
+    renderer.setSize(innerWidth, innerHeight, false);
   }
+  camera.fov = projection.fovY;
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+}
+function sceneFocusDistance() {
+  const center = navigation?.box?.getCenter(new THREE.Vector3());
+  const distance = center ? camera.position.distanceTo(center) : 2;
+  return THREE.MathUtils.clamp(distance, 0.5, 50);
 }
 function constrain(p) {
   if (!guard) return navigation ? navigation.clamp(p) : p;
@@ -324,6 +434,7 @@ async function load(
   requestedType = null,
   preserveView = false,
   cinematic = false,
+  preserveModes = false,
 ) {
   const overview =
     false; // Never preload the 2.6M-point overview alongside Gaussian assets.
@@ -333,22 +444,45 @@ async function load(
     ? {
         position: camera.position.clone(),
         quaternion: camera.quaternion.clone(),
+        projection: cameraProjectionOverride ? cloneProjection(cameraProjectionOverride) : null,
+        focus: studioFocusDistance,
       }
+    : null;
+  const savedModes = preserveModes
+    ? { guard, detached: cameraDetached, trajectory: line?.visible ?? false, focus: studioFocusDistance }
     : null;
   document.querySelectorAll("nav button").forEach((b) => (b.disabled = true));
   const g = ++generation;
+  phase = "loading";
+  loadError = null;
   $("load-progress").value = 0;
   $("load-status").textContent = "下载场景";
   ready = false;
   window.viewerReady = false;
   if (!cinematic) {
+    $("loading").style.display = "";
     $("loading").classList.remove("done");
     renderer.domElement.style.opacity = 1;
   }
   $("error").hidden = true;
   index = i;
   config = configs[i];
+  if (config.captureCalibrationStatus !== "calibrated")
+    console.warn(
+      `Scene ${config.id} has no usable capture K (${config.captureCalibrationStatus}); ` +
+      "using a perspective view, which is NOT a calibrated projection.",
+    );
+  try {
+    await ensureDroneModel(i);
+  } catch (error) {
+    // The drone is cosmetic; a model failure must not block the scene.
+    console.warn("Drone model unavailable", error);
+    droneModelStatus = { loaded: false, error: String(error?.message ?? error) };
+  }
+  if (g !== generation) return;
   activeType = overview ? "points" : (requestedType ?? config.type);
+  cameraProjectionOverride = saved?.projection ?? null;
+  cameraDetached = false;
   projectCamera();
   heightColors = false;
   contact.visible = false;
@@ -479,6 +613,7 @@ async function load(
       camera.quaternion.copy(saved.quaternion);
       angles(saved.quaternion);
       velocity.set(0, 0, 0);
+      studioFocusDistance = saved.focus;
     } else if (overview) {
       guard = false;
       position.copy(transform(config.pointInitial.position));
@@ -489,7 +624,14 @@ async function load(
       angles(camera.quaternion);
       overviewTimer = 0;
     } else go(config.initial, 1.8, true);
-    if (strictGS() && guard) {
+    if (!saved) studioFocusDistance = sceneFocusDistance();
+    if (savedModes) {
+      guard = savedModes.guard;
+      cameraDetached = savedModes.detached;
+      line.visible = savedModes.trajectory;
+      studioFocusDistance = savedModes.focus;
+    }
+    if (strictGS() && guard && !saved) {
       rail.constrain(position, camera.quaternion);
       camera.position.copy(position);
       angles(camera.quaternion);
@@ -506,7 +648,15 @@ async function load(
     }
     renderScene();
     gl.finish(); // Include the first submitted frame in loading time.
+    // Screenshot consumers read the canvas immediately after ready=true; the
+    // loading overlay must already be gone and a real frame must be behind it.
+    if (embed || capture) {
+      $("loading").classList.add("done");
+      $("loading").style.display = "none";
+    }
     ready = true;
+    phase = "ready";
+    loadError = null;
     adaptiveCooldown = performance.now() + (discreteGPU ? 12000 : 2000);
     window.viewerReady = true;
     $("load-progress").value = 100;
@@ -525,7 +675,10 @@ async function load(
     updateHUD();
   } catch (e) {
     console.error(e);
+    phase = "error";
+    loadError = String(e?.message ?? e);
     $("loading").classList.add("done");
+    if (embed || capture) $("loading").style.display = "none";
     $("error").hidden = false;
   } finally {
     document
@@ -546,8 +699,32 @@ function updateHUD() {
     ? "<b>W A S D</b> 水平推力 <b>Q E</b> 偏航 <b>Space / ⇧</b> 升降"
     : "<b>W A S D</b> 移动 <b>Q E</b> 转向 <b>R F</b> 升降 <b>⇧</b> 加速";
 }
-function toggleFlight() {
-  flight = !flight;
+function emitStudioChange(kind, detail = {}) {
+  window.dispatchEvent(new CustomEvent("studio-change", { detail: { kind, ...detail } }));
+}
+function markCameraChanged(kind = "camera") {
+  cameraChangeKind = kind;
+  cameraChangePending = true;
+  const now = performance.now();
+  if (!studioCameraPending && now - lastStudioCameraAt >= 33) flushStudioCamera();
+}
+function flushStudioCamera() {
+  if (!cameraChangePending) return;
+  const now = performance.now();
+  if (studioCameraPending) return;
+  if (now - lastStudioCameraAt < 33) {
+    studioCameraPending = true;
+    setTimeout(() => { studioCameraPending = false; flushStudioCamera(); }, 33 - (now - lastStudioCameraAt));
+    return;
+  }
+  cameraChangePending = false;
+  lastStudioCameraAt = now;
+  window.dispatchEvent(new Event("studio-camera"));
+}
+function setFlight(enabled) {
+  const next = Boolean(enabled);
+  if (next === flight) return;
+  flight = next;
   drone.visible = flight;
   velocity.set(0, 0, 0);
   tween = null;
@@ -555,6 +732,57 @@ function toggleFlight() {
   angles(camera.quaternion);
   if (!strictGS() && guard) pitch = 0;
   updateHUD();
+  wakeRender();
+  markCameraChanged("flight");
+  emitStudioChange("flight", { value: flight });
+}
+function toggleFlight() {
+  setFlight(!flight);
+}
+function setGuided(enabled) {
+  const next = Boolean(enabled);
+  if (next === guard) return;
+  guard = next;
+  if (guard) {
+    cameraDetached = false;
+    if (ready) {
+      constrain(position);
+      if (strictGS() && rail) {
+        rail.constrain(position, camera.quaternion);
+        camera.position.copy(position);
+        angles(camera.quaternion);
+      } else camera.position.copy(position);
+    }
+  }
+  updateHUD();
+  wakeRender();
+  markCameraChanged("guided");
+  emitStudioChange("guided", { value: guard });
+}
+function setTrajectory(enabled) {
+  if (!line) return false;
+  line.visible = Boolean(enabled);
+  emitStudioChange("trajectory", { value: line.visible });
+  return true;
+}
+function setCruiseMode(enabled) {
+  const next = Boolean(enabled);
+  if (next) {
+    if (!path) return false;
+    openingRail = null;
+    overviewTimer = null;
+    tween = null;
+    flight = false;
+    drone.visible = false;
+    cameraDetached = false;
+    cruise = true;
+    cruiseU = 0;
+  } else cruise = false;
+  updateHUD();
+  wakeRender();
+  markCameraChanged("cruise");
+  emitStudioChange("cruise", { value: cruise });
+  return true;
 }
 function setCruise(u) {
   if (config.exactCruise && activeType === "splat") {
@@ -584,6 +812,9 @@ function setCruise(u) {
 function step(dt) {
   if (!ready) return;
   time += dt;
+  // A held navigation key keeps the idle detector alive even on the first
+  // post-wake frame, when dt and the visible displacement are tiny.
+  if (hasNavigationInput(keys) || velocity.lengthSq() > 1e-8) lastMotionAt = performance.now();
   if (overviewTimer !== null) {
     overviewTimer += dt;
     if (overviewTimer > 2) {
@@ -609,6 +840,7 @@ function step(dt) {
     camera.quaternion.copy(pose.q);
     angles(pose.q);
     if (openingRail >= 1.8) openingRail = null;
+    markCameraChanged("animation");
     renderScene();
     return;
   }
@@ -619,10 +851,11 @@ function step(dt) {
     const u = Math.min(1, tween.t / tween.duration),
       s = u * u * (3 - 2 * u);
     position.lerpVectors(tween.start, tween.end, s);
-    constrain(position);
+    if (!cameraDetached) constrain(position);
     camera.quaternion.slerpQuaternions(tween.q0, tween.q, s);
     angles(camera.quaternion);
     if (u === 1) tween = null;
+    markCameraChanged("animation");
   } else if (cruise && path) {
     cruiseU = Math.min(
       1,
@@ -633,9 +866,11 @@ function step(dt) {
             Math.max(0.01, path.getLength())),
     );
     setCruise(cruiseU);
+    markCameraChanged("cruise");
     if (cruiseU >= 1) {
       cruise = false;
       updateHUD();
+      emitStudioChange("cruise", { value: false, automatic: true });
     }
   } else {
     yaw +=
@@ -662,10 +897,17 @@ function step(dt) {
       velocity.lerp(input, 1 - Math.exp(-dt * 7));
     }
     const wanted = position.clone().addScaledVector(velocity, dt);
-    if (!guard && navigation) position.copy(navigation.move(position, wanted, flight ? .22 : .12));
+    if (cameraDetached) position.copy(wanted);
+    else if (!guard && navigation) position.copy(navigation.move(position, wanted, flight ? .22 : .12));
     else position.copy(constrain(wanted.clone()));
     if (wanted.distanceToSquared(position) > 1e-10) velocity.multiplyScalar(.3);
-    if (!flight || (strictGS() && guard)) camera.rotation.set(pitch, yaw, roll, "YXZ");
+    if (!flight || (strictGS() && guard)) {
+      // A detached inspection pose keeps its exact quaternion while idle; only
+      // an explicit yaw key (pointer drag already writes the rotation) changes it.
+      if (!cameraDetached || keys.has("KeyQ") || keys.has("KeyE"))
+        camera.rotation.set(pitch, yaw, roll, "YXZ");
+    }
+    if (x || z || y || keys.has("KeyQ") || keys.has("KeyE")) markCameraChanged("input");
   }
   drone.position.copy(position);
   drone.rotation.y = yaw;
@@ -678,9 +920,10 @@ function step(dt) {
     const behind = new THREE.Vector3(0, .2, .9).applyQuaternion(
       new THREE.Quaternion().setFromEuler(new THREE.Euler(pitch, yaw, 0, "YXZ")));
 
-    const desired = constrain(position.clone().add(behind));
+    const desired = cameraDetached ? position.clone().add(behind) : constrain(position.clone().add(behind));
     const nextCamera = camera.position.clone().lerp(desired, 1 - Math.exp(-dt * 6));
-    camera.position.copy(!guard && navigation ? navigation.move(camera.position, nextCamera) : constrain(nextCamera));
+    camera.position.copy(cameraDetached ? nextCamera
+      : (!guard && navigation ? navigation.move(camera.position, nextCamera) : constrain(nextCamera)));
     const target = position
       .clone()
       .add(
@@ -744,38 +987,35 @@ window.addEventListener("keydown", (e) => {
     tween = null;
     openingRail = null;
     overviewTimer = null;
-    cruise = false;
+    if (cruise) {
+      cruise = false;
+      emitStudioChange("cruise", { value: false });
+    }
     updateHUD();
   }
-  if (e.code === "Tab") toggleFlight();
+  if (e.code === "Tab") setFlight(!flight);
   if (e.code === "KeyH") document.body.classList.toggle("clean");
-  if (e.code === "KeyG") {
-    guard = !guard;
-    constrain(position);
-    updateHUD();
+  if (e.code === "KeyG") setGuided(!guard);
+  if (e.code === "KeyT") setTrajectory(!(line?.visible ?? false));
+  if (e.code === "KeyV" && config.pointUrl) {
+    // In embed mode the parent owns the representation choice; never switch
+    // this viewport to the legacy point cloud behind its back.
+    if (embed) return;
+    const next = activeType === "splat" ? "points" : "splat";
+    load(index, next, true).then(() => {
+      if (ready) emitStudioChange("representation", { value: activeType });
+    });
   }
-  if (e.code === "KeyT") line.visible = !line.visible;
-  if (e.code === "KeyV" && config.pointUrl)
-    load(index, activeType === "splat" ? "points" : "splat", true);
   if (e.code === "KeyC" && activeType === "points") {
     heightColors = !heightColors;
     cloud.material.uniforms.heightMode.value = +heightColors;
   }
-  if (e.code === "KeyP") {
-    openingRail = null;
-    overviewTimer = null;
-    cruise = !cruise;
-    cruiseU = 0;
-    tween = null;
-    flight = false;
-    drone.visible = false;
-    updateHUD();
-  }
+  if (e.code === "KeyP") setCruiseMode(!cruise);
   if (e.code.startsWith("Digit")) {
     const v = config.presets?.[Number(e.code.slice(5)) - 1];
-    if (v) go(v);
+    if (v) { go(v); markCameraChanged("preset"); }
   }
-  if (e.code === "BracketRight" || e.code === "BracketLeft") navigate(configs[(index + (e.code === "BracketRight" ? 1 : configs.length - 1)) % configs.length].id);
+  if (!embed && (e.code === "BracketRight" || e.code === "BracketLeft")) navigate(configs[(index + (e.code === "BracketRight" ? 1 : configs.length - 1)) % configs.length].id);
 });
 window.addEventListener("keyup", (e) => keys.delete(e.code));
 window.addEventListener("blur", () => keys.clear());
@@ -790,9 +1030,16 @@ renderer.domElement.addEventListener("pointermove", (e) => {
   if ((!dragging && document.pointerLockElement !== renderer.domElement) || !ready) return;
   wakeRender();
   tween = null;
-  cruise = false;
+  if (cruise) {
+    cruise = false;
+    emitStudioChange("cruise", { value: false });
+  }
   yaw -= e.movementX * 0.003;
   pitch = THREE.MathUtils.clamp(pitch - e.movementY * .003, -85 * Math.PI / 180, 85 * Math.PI / 180);
+  // Apply immediately so a detached (studio) pose still rotates visibly even
+  // when step() is preserving the exact quaternion.
+  camera.rotation.set(pitch, yaw, roll, "YXZ");
+  markCameraChanged("pointer");
 });
 $("hide").onclick = () => document.body.classList.add("clean");
 window.addEventListener("pagehide", () => {
@@ -808,7 +1055,7 @@ window.addEventListener("resize", () => {
     viewportWidth = innerWidth; viewportHeight = innerHeight;
     camera.aspect = innerWidth / innerHeight; projectCamera();
     // Change dimensions AND DPR once, with no CSS/DOM size mutation.
-    if (!config?.captureCalibration) renderer.setDrawingBufferSize(innerWidth, innerHeight, ratio);
+    if (currentProjection().kind !== "calibrated") renderer.setDrawingBufferSize(innerWidth, innerHeight, ratio);
     noteResize(now);
     wakeRender(); lastMotionAt = now;
   };
@@ -824,7 +1071,10 @@ function navigate(id, nextQuality = quality, preserve = false) {
   const url = new URL(location.href); url.searchParams.set("scene", id);
   url.searchParams.set("quality", nextQuality); location.replace(url);
 }
-$("quality").onchange = e => navigate(config.id, e.target.value, true);
+$("quality").onchange = e => {
+  if (embed) applyQuality(e.target.value).catch(error => console.error(error));
+  else navigate(config.id, e.target.value, true);
+};
 function animateFrame(timestamp) {
   if (timestamp === lastAnimationTimestamp) duplicateAnimationFrames++;
   lastAnimationTimestamp = timestamp;
@@ -832,7 +1082,7 @@ function animateFrame(timestamp) {
     dt = Math.min((now - last) / 1000, 0.04);
   const frameMs = now - last; currentFrameMs = frameMs;
   last = now;
-  if (ready && !document.hidden && !window.manualCapture && !params.has("benchmark") && now > adaptiveCooldown) {
+  if (ready && !qualityLocked && !document.hidden && !window.manualCapture && !params.has("benchmark") && now > adaptiveCooldown) {
     slowFrames.push(frameMs);
     const elapsed = slowFrames.reduce((sum, ms) => sum + ms, 0);
     if (!discreteGPU && elapsed >= 1500) {
@@ -846,26 +1096,322 @@ function animateFrame(timestamp) {
     }
   }
   if (!window.manualCapture) step(dt);
+  flushStudioCamera();
 }
 renderer.setAnimationLoop(animateFrame);
+function stopStudioMotion() {
+  flight = false;
+  drone.visible = false;
+  cruise = false;
+  cruiseU = 0;
+  tween = null;
+  openingRail = null;
+  overviewTimer = null;
+  velocity.set(0, 0, 0);
+}
+function studioGetState() {
+  const size = renderer.getDrawingBufferSize(new THREE.Vector2());
+  const canvas = renderer.domElement;
+  let corridorDistance = null;
+  if (coverage.length) {
+    let best = Infinity;
+    for (const point of coverage) best = Math.min(best, point.distanceToSquared(camera.position));
+    corridorDistance = Math.sqrt(best);
+  }
+  return {
+    ready,
+    status: phase,
+    error: loadError || (window.viewerBlocked ? String(window.viewerBlocked) : null),
+    blocked: Boolean(window.viewerBlocked),
+    loadingProgress: Number($("load-progress")?.value ?? 0),
+    scene: config?.id ?? null,
+    title: config?.name ?? null,
+    quality,
+    qualityLocked,
+    calibration: config?.captureCalibrationStatus ?? "unknown",
+    calibrated: config?.captureCalibrationStatus === "calibrated",
+    projectionNote: currentProjection().kind === "calibrated"
+      ? "capture K, off-centre principal point preserved"
+      : "perspective view, not a calibrated projection",
+    gpu: gpuName,
+    software: softwareGPU,
+    discrete: discreteGPU,
+    representation: activeType,
+    // Studio consumers treat `points` as a point count for the point-cloud
+    // representation and fall back to gaussianCount for 3DGS.
+    points: activeType === "points"
+      ? (cloud?.geometry?.attributes?.position?.count ?? null)
+      : null,
+    pointCloudAvailable: Boolean(config?.pointUrl),
+    gaussianCount: cloud?.packedSplats?.numSplats ?? null,
+    flight,
+    cruise,
+    guided: guard,
+    trajectoryEnabled: line?.visible ?? false,
+    cameraDetached,
+    intro: overviewTimer !== null || openingRail !== null,
+    position: position.toArray(),
+    camera: camera.position.toArray(),
+    cameraQuaternion: camera.quaternion.toArray(),
+    yaw, pitch, roll,
+    projection: currentProjection(),
+    corridorDistance,
+    distance: corridorDistance,
+    distanceToFocus: studioFocusDistance,
+    altitude: camera.position.y - (config?.groundY ?? -0.9),
+    canvas: {
+      width: canvas.width, height: canvas.height,
+      cssWidth: canvas.clientWidth, cssHeight: canvas.clientHeight,
+    },
+    drawingBuffer: [size.x, size.y],
+    resolutionScale, drawingScale,
+    renderLoopRunning, idleSettled,
+    captureViewCount: rail?.views?.length ?? 0,
+    droneModel: droneModelStatus,
+    droneVisible: drone.visible,
+    embed,
+  };
+}
+function studioGetCamera() {
+  // Keep the target distance the caller supplied (orbit/zoom depend on it), so
+  // getCamera -> setCamera -> getCamera is symmetric and matches the point view.
+  return poseFromCamera(camera, currentProjection(), Math.max(0.01, studioFocusDistance));
+}
+function studioGetCaptureViews() {
+  if (!ready || !rail) return [];
+  const calibration = config?.captureCalibration;
+  const fallback = calibration
+    ? {
+        kind: "calibrated",
+        K: calibration.K.map((row) => row.slice()),
+        resolution: calibration.resolution.slice(),
+      }
+    : { kind: "perspective", fovY: config?.fov ?? 58 };
+  return rail.views.map((view, i) => {
+    const frameId = config?.viewFrameIds?.[i];
+    const record = config?.captureCameras?.find((cameraRecord) => cameraRecord.frame_id === frameId);
+    const recordCalibrated = record && Array.isArray(record.K) && record.K.length === 3 &&
+      record.K.every((row) => Array.isArray(row) && row.length === 3 && row.every(Number.isFinite)) &&
+      record.K[0][0] > 0 && record.K[1][1] > 0 &&
+      Array.isArray(record.resolution) && record.resolution.length === 2 &&
+      record.resolution.every((value) => Number.isFinite(value) && value > 0);
+    const projection = recordCalibrated
+      ? { kind: "calibrated", K: record.K.map((row) => row.slice()), resolution: record.resolution.slice() }
+      : fallback;
+    return poseFromPositionQuaternion(view.p, view.q, projection, 1);
+  });
+}
+function studioSetCamera(pose) {
+  const parsed = parsePose(pose);
+  const quaternion = poseQuaternion(parsed);
+  stopStudioMotion();
+  // A supplied pose is an explicit inspection pose: no corridor snap, no
+  // bounds clamp, and no guided rail pulling it back on the next frame.
+  guard = false;
+  cameraDetached = true;
+  position.copy(parsed.eye);
+  camera.position.copy(parsed.eye);
+  camera.quaternion.copy(quaternion);
+  camera.up.copy(parsed.up);
+  angles(quaternion);
+  cameraProjectionOverride = cloneProjection(parsed.projection);
+  studioFocusDistance = Math.max(0.01, parsed.eye.distanceTo(parsed.target));
+  projectCamera();
+  wakeRender();
+  idleSettled = false;
+  renderScene();
+  updateHUD();
+  return studioGetCamera();
+}
+function studioGesture(kind, dx = 0, dy = 0) {
+  if (!ready) throw Error("viewer is not ready");
+  const movementX = Number(dx), movementY = Number(dy);
+  if (!Number.isFinite(movementX) || !Number.isFinite(movementY))
+    throw new TypeError("gesture dx/dy must be finite CSS pixels");
+  stopStudioMotion();
+  guard = false;
+  cameraDetached = true;
+  angles(camera.quaternion);
+  if (kind === "rotate") {
+    // Orbit around the focus target, matching the workbench camera; this keeps
+    // the view direction and roll consistent when the two viewports are synced.
+    const distance = Math.max(MIN_DISTANCE, studioFocusDistance);
+    const target = camera.position.clone().addScaledVector(
+      new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion), distance);
+    let offset = camera.position.clone().sub(target);
+    const up = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
+    offset = rotateVectorAround(offset, up, -movementX * ROTATE_RADIANS_PER_PIXEL);
+    if (movementY) {
+      const back = offset.clone().normalize();
+      let right = new THREE.Vector3().crossVectors(up, back);
+      if (right.lengthSq() < 1e-12) right.set(1, 0, 0).applyQuaternion(camera.quaternion);
+      right.normalize();
+      offset = rotateVectorAround(offset, right, -movementY * ROTATE_RADIANS_PER_PIXEL);
+      up.applyAxisAngle(right, -movementY * ROTATE_RADIANS_PER_PIXEL);
+    }
+    const eye = target.clone().add(offset);
+    const quaternion = new THREE.Quaternion().setFromRotationMatrix(
+      new THREE.Matrix4().lookAt(eye, target, up),
+    );
+    position.copy(eye);
+    camera.position.copy(eye);
+    camera.up.copy(up);
+    camera.quaternion.copy(quaternion);
+    angles(quaternion);
+  } else if (kind === "pan") {
+    const units = PAN_FRACTION_PER_PIXEL * Math.max(MIN_DISTANCE, studioFocusDistance);
+    const offset = panOffset(camera.quaternion, movementX, movementY, units);
+    position.add(offset);
+    camera.position.add(offset);
+  } else if (kind === "zoom") {
+    const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+    const distance = THREE.MathUtils.clamp(
+      studioFocusDistance * zoomFactor(movementY), MIN_DISTANCE, MAX_DISTANCE);
+    const travel = studioFocusDistance - distance;
+    position.addScaledVector(forward, travel);
+    camera.position.addScaledVector(forward, travel);
+    studioFocusDistance = distance;
+  } else {
+    throw Error(`unknown gesture '${kind}' (expected rotate, pan or zoom)`);
+  }
+  wakeRender();
+  idleSettled = false;
+  renderScene();
+  // This is an explicitly requested API gesture. The caller owns linking and
+  // acknowledgement; do not later report it as a manual mouse/keyboard change.
+  return studioGetCamera();
+}
+function resetStudioView() {
+  if (!ready) throw Error("viewer is not ready");
+  stopStudioMotion();
+  guard = params.get("guided") !== "0";
+  cameraDetached = false;
+  cameraProjectionOverride = null;
+  const eye = transform(config.initial.position);
+  position.copy(constrain(eye));
+  camera.position.copy(position);
+  const quaternion = config.initial.quaternion
+    ? rail.view(config.initial).q
+    : quatAt(eye, transform(config.initial.target));
+  camera.quaternion.copy(quaternion);
+  camera.up.set(0, 1, 0);
+  angles(quaternion);
+  if (guard && strictGS() && rail) {
+    rail.constrain(position, camera.quaternion);
+    camera.position.copy(position);
+    angles(camera.quaternion);
+  } else if (!guard) {
+    roll = 0;
+    camera.rotation.set(pitch, yaw, roll, "YXZ");
+  }
+  studioFocusDistance = sceneFocusDistance();
+  projectCamera();
+  updateHUD();
+  wakeRender();
+  idleSettled = false;
+  renderScene();
+  markCameraChanged("reset");
+  emitStudioChange("reset", { value: true });
+}
+async function applyQuality(value) {
+  const next = String(value);
+  if (!["high", "medium", "low"].includes(next))
+    throw new RangeError("quality must be 'high', 'medium' or 'low'");
+  const changed = next !== quality;
+  quality = next;
+  qualityLocked = true;
+  $("quality").value = next;
+  if (ready && activeType === "splat") {
+    // Reload the asset in place instead of navigating: a document reload would
+    // destroy window.studioPort and the parent's iframe handle.
+    await load(index, activeType, true, false, true);
+    if (!ready) throw Error(`quality reload failed: ${loadError ?? "unknown error"}`);
+  }
+  renderScene();
+  emitStudioChange("quality", { value: quality });
+  return { ok: true, quality, changed };
+}
+function studioControl(options) {
+  if (!options || typeof options !== "object" || Array.isArray(options))
+    throw new TypeError("control options must be an object");
+  const known = new Set(["flight", "cruise", "guided", "trajectoryEnabled", "reset", "quality"]);
+  for (const key of Object.keys(options))
+    if (!known.has(key)) throw Error(`unsupported control option '${key}'`);
+  if (options.flight !== undefined && typeof options.flight !== "boolean")
+    throw new TypeError("control.flight must be boolean");
+  if (options.cruise !== undefined && typeof options.cruise !== "boolean")
+    throw new TypeError("control.cruise must be boolean");
+  if (options.guided !== undefined && typeof options.guided !== "boolean")
+    throw new TypeError("control.guided must be boolean");
+  if (options.trajectoryEnabled !== undefined && typeof options.trajectoryEnabled !== "boolean")
+    throw new TypeError("control.trajectoryEnabled must be boolean");
+  if (options.reset !== undefined && options.reset !== true)
+    throw new TypeError("control.reset must be true when present");
+  if (options.quality !== undefined && !["high", "medium", "low"].includes(options.quality))
+    throw new RangeError("control.quality must be 'high', 'medium' or 'low'");
+  if (options.flight === true && options.cruise === true)
+    throw Error("flight and cruise cannot both be enabled");
+  if (options.reset === true) {
+    resetStudioView();
+    return { ok: true, changed: ["reset"], state: studioGetState(), camera: studioGetCamera() };
+  }
+  const changed = [];
+  if (options.flight !== undefined) {
+    if (!ready) throw Error("viewer is not ready");
+    setFlight(options.flight); changed.push("flight");
+  }
+  if (options.cruise !== undefined) {
+    if (!ready) throw Error("viewer is not ready");
+    if (!setCruiseMode(options.cruise)) throw Error("cruise requires a capture path");
+    changed.push("cruise");
+  }
+  if (options.guided !== undefined) {
+    if (!ready) throw Error("viewer is not ready");
+    setGuided(options.guided); changed.push("guided");
+  }
+  if (options.trajectoryEnabled !== undefined) {
+    if (!ready) throw Error("viewer is not ready");
+    if (!setTrajectory(options.trajectoryEnabled)) throw Error("no trajectory line for this scene");
+    changed.push("trajectoryEnabled");
+  }
+  if (options.quality !== undefined) {
+    return applyQuality(options.quality).then((result) => ({
+      ok: true, changed: [...changed, "quality"], quality: result.quality,
+      state: studioGetState(), camera: studioGetCamera(),
+    }));
+  }
+  return { ok: true, changed, state: studioGetState(), camera: studioGetCamera() };
+}
+installStudioPort({
+  getState: studioGetState,
+  getCamera: studioGetCamera,
+  setCamera: studioSetCamera,
+  gesture: studioGesture,
+  control: studioControl,
+  getCanvas: () => renderer.domElement,
+  getCaptureViews: studioGetCaptureViews,
+});
 window.viewer = {
   load: i => navigate(configs[i].id),
   step,
   go,
   toggleFlight,
   referenceView() {
-    guard = false; velocity.set(0,0,0); flight = false; drone.visible = false;
-    openingRail = null; overviewTimer = null; tween = null; cruise = false;
+    stopStudioMotion();
+    guard = false; cameraDetached = false; cameraProjectionOverride = null;
     position.copy(transform(config.initial.position)); camera.position.copy(position);
     camera.quaternion.copy(config.initial.quaternion ? rail.view(config.initial).q : quatAt(position, transform(config.initial.target)));
     angles(camera.quaternion); renderScene();
+    markCameraChanged("reference");
   },
   moveBy(offset, yawDegrees = 0) {
     openingRail = null; tween = null; cruise = false; velocity.set(0,0,0);
     const desired = position.clone().add(V(offset));
-    position.copy(!guard && navigation ? navigation.move(position, desired, flight ? .22 : .12) : constrain(desired));
+    position.copy(cameraDetached ? desired
+      : (!guard && navigation ? navigation.move(position, desired, flight ? .22 : .12) : constrain(desired)));
     yaw += THREE.MathUtils.degToRad(yawDegrees); camera.rotation.set(pitch, yaw, roll, "YXZ");
     if (!flight) camera.position.copy(position); renderScene();
+    markCameraChanged("moveBy");
   },
   get navigation() { return navigation; },
   get captureCenters() { return coverage.map(p => p.toArray()); },
@@ -890,6 +1436,7 @@ window.viewer = {
     setCruise(u);
     camera.position.copy(position);
     renderScene();
+    markCameraChanged("cruiseAt");
   },
   get state() {
     return {
@@ -929,13 +1476,8 @@ window.viewer = {
 };
 try {
   // One or more scene manifests, comma-separated; [ / ] or the scene buttons switch between them.
-  const manifestUrl = (params.get('manifest') || 'scene.json').split(',')[0];
   configs = await Promise.all((params.get('manifest') || 'scene.json').split(',').map(loadSceneContract));
   configs.forEach((c, i) => { if (configs.findIndex(o => o.id === c.id) !== i) c.id = `${c.id}-${i}`; });
-  const model = await loadDroneModel(configs[0].sceneContract.droneModel, manifestUrl);
-  tilt.add(model.group);
-  rotors.push(...model.rotors);
-  droneModelStatus = model.status;
   for (const [id, label, group] of configs.map(s=>[s.id,s.name,s.id])) {
     const b = document.createElement("button"); b.textContent = label; b.dataset.group = group;
     b.onclick = () => navigate(id); $("scenes").append(b);
@@ -945,6 +1487,8 @@ try {
     $("loading").classList.add("done"); $("error").hidden = false;
     $("error").textContent = "浏览器正在使用软件渲染，已暂停三维加载以避免电脑卡顿。请在 Edge 设置 → 系统和性能中启用图形加速并重启浏览器。独显不是必要条件。";
     window.viewerBlocked = "software-renderer";
+    phase = "error";
+    loadError = "software-renderer";
   } else {
     const id = params.get("scene") || configs[0].id;
     await load(Math.max(0, configs.findIndex(s => s.id === id)));
@@ -952,5 +1496,7 @@ try {
   if (params.has("clean")) document.body.classList.add("clean");
 } catch (e) {
   console.error(e);
+  phase = "error";
+  loadError = String(e?.message ?? e);
   $("error").hidden = false;
 }

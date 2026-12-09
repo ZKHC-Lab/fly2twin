@@ -34,4 +34,4 @@ CUDA 解释器与 ROS 解释器分别配置。
 
 Omega 模型代码仍作为外部模型依赖，由 `reconstruct_script`、`warm_worker_script` 和 `validator_script` 显式指定。
 它们的 GPU 仲裁调用使用已安装的公共运行时。
-权重的路径和 SHA256 保持显式配置。NX 台架配置（`tools/nx_bench/profiles/`）是具体设备示例，不是可直接复制到任意机器的通用配置。
+权重的路径和 SHA256 保持显式配置。NX 台架配置（仓库根目录的 `tools/nx_bench/profiles/`，内部工具）是具体设备示例，不是可直接复制到任意机器的通用配置。

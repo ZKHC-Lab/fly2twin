@@ -6,7 +6,7 @@
 
 ## 1. 配置
 
-以下是 bag 回放配置（`tools/bag/profiles/`）与模板不同的主要项，不是可以单独启动的完整 profile。NX 台架配置（`tools/nx_bench/profiles/`）在这些项上与它相同（2026-11-25 对齐，未在 NX 上运行过），只有路径、解释器、端口、内存门槛、超时等机器相关的项不同。
+以下是 bag 回放配置（仓库根目录的 `tools/bag/profiles/`）与模板不同的主要项，不是可以单独启动的完整 profile。NX 台架配置（`tools/nx_bench/profiles/`）在这些项上与它相同（2026-11-25 对齐，未在 NX 上运行过），只有路径、解释器、端口、内存门槛、超时等机器相关的项不同。
 
 模板（`config/*.template.yaml`）默认 `pose_time_offset_stage: backend`、每窗一个尺度、`frame_pose_fusion: false`：按模板跑出的会话无法导出交付包（导出要求偏移在采集端施加，`drone3d_onboard/export.py`），Web 走旧显示算法。
 
@@ -229,6 +229,8 @@ R1（2026-10-29，restructure 代码，本机 Noetic 容器 1× 回放 office_gs
 | 落地 BA 耗时与内存（本机 CPU 4 线程） | 1,842 s（SIFT 提取 92 s、匹配 95 s、XFeat 1,348 s、全局 BA 299 s），峰值 RSS 3.6 GiB | 已记录 |
 | 在线点云对雷达局部平面 P50 ≤3.555 cm、P90 ≤7.775 cm、无参照 ≤25.7% | 3.80 cm、7.72 cm、34.5%（115 帧、140,314 个有参照样本） | P90 通过，P50 与无参照未通过 |
 
+这个指标的算法：每 5 个关键帧取 1 帧，每帧在深度图上每隔 4 个像素取一个采样点，只留光轴深度 0.3 < z ≤ 4 m、且离深度跳变、无效像素和图像边界都超过 4 个像素的点。雷达参照取扫描中点落在彩色图时间加 40 ms 前后各 0.5 s 内的扫描。对每个采样点找半径 10 cm 内的雷达点：不足 8 个记为无参照；够 8 个但不成平面（邻点协方差的最小特征值占特征值总和超过 0.05）记为非平面，不参与统计；其余的拟合平面，取采样点到平面的绝对距离。P50、P90 是这些距离的第 50、90 百分位，无参照比例是无参照点占全部采样点的比例。偏得远的点在 10 cm 内找不到雷达点，会记成无参照而不进距离统计，所以距离要和无参照比例一起看。
+
 雷达判据来自 L0（512 深度、135 帧），本次是 384 深度、不同关键帧，样本集不同，只能作量级参照。两次回放的关键帧时刻不同（前 18 窗只有 2 窗帧集合相同），窗口尺度差（中位 4%）不能归因于代码改动。NX 的 CPU 比本机慢数倍，XFeat 要放到 GPU 上跑，落地 BA 才可行。
 
 联合回放（2026-11-03，修复采集封存、内存保护、队列容量 1000、在线点云增量之后；office_gs_04.bag 第 60–960 s，1×，选帧间隔判据 3.5 s；宿主同时每 10 s 写 512 MiB 并刷盘，回放中每 30 s 请求一次在线点云；不导出交付包）：
@@ -254,13 +256,4 @@ NX 实机回放（2026-11-03，Orin NX 16 GB，L4T R35.6.1，nvpmodel 15W（这�
 | 采集 | 选帧判据 3.5 s 时，第 14 窗出现 4.30 s 空档并失败；判据放宽到 10 s 时 38 窗都采集成功，已处理部分最大间隔 2.24 s。采集节点每秒实际收到的图像中位 9 张、p10 2 张（Python 处理 1280×720 原图接近上限） |
 | 交付包导出 | 12 窗 343 帧 82.8 s，峰值 RSS 736 MB |
 
-结论：按现参数 NX 跟不上实时，落地后需要排队处理（27 min 飞行估计还要 70–80 min）。测试时的版本 STOP 会删除未重建窗口；2026-11-03 起改为 STOP 只停采集、处理完积压再结束（见 G4_INTEGRATION.md「失败与存储」）。本机验证：office_gs_04 回放 5 min 加写盘压力，STOP 时还剩 5 窗，19/19 窗成功后自动停止；交付包导出前会等 G4 发布含全部窗口的修订。NX 的 worker 环境没有 pycolmap，落地 BA 未在 NX 上测；真实传感器并发（相机驱动、FAST-LIO）尚未验证。本机通过不代表 NX 生产验收通过。
-
-## 证据索引（本机来源标注，不依赖本地文件阅读正文）
-
-- Data/experiments/onboard_v1_20261028/：测试日志、融合等价检查、回放与 BA 原始输出、REPORT.md。
-- Data/experiments/restructure_20261029/r1/：restructure 上的 R1 回放、交付包 session_delivery_v2、落地 BA、雷达评测与 REPORT.md。
-- Data/experiments/onboard_20261103/：写盘压力对照（stress_old2 / stress_new / stress_new2）、联合回放 joint_900、增量融合逐修订回放 incremental_equivalence.json（逐位核对版 incremental_equivalence_v1.json）与 REPORT.md。
-- Data/experiments/overlap_20261103/：共享帧 10/5 与推理 288 的 A/B 回放（eval.json、交付点云）、逐点证据与逐窗尺度分析（evidence_analysis.py、window_scale_check.py）。
-- Data/experiments/nx_bench_20261103/：NX 实机回放两次的日志（tegrastats、逐进程 CPU、图像到达时间、journal）、analyze.py 汇总与 REPORT.md。
-- Data/experiments/onboard_ba_20261028/REPORT.md：原 L0 雷达局部平面 P50/P90 3.555/7.775 cm，无参照 25.7%；135 帧共同内部像素，0.3<z≤4m、stride4、扫描中点 RGB+40ms±0.5s、10cm 半径、≥8 邻点、PCA 最小特征值/和≤0.05。
+结论：按现参数 NX 跟不上实时，落地后需要排队处理（27 min 飞行估计还要 70–80 min）。测试时的版本 STOP 会删除未重建窗口；2026-11-03 起改为 STOP 只停采集、处理完积压再结束（见 G4_INTEGRATION.md「失败与存储」）。本机验证：office_gs_04 回放 5 min 加写盘压力，STOP 时还剩 5 窗，19/19 窗成功后自动停止。会话停止前等 G4 发布含全部成功窗口的修订，队列已空时也等；导出程序只检查地图是否完整，不等待。NX 的 worker 环境没有 pycolmap，落地 BA 未在 NX 上测；真实传感器并发（相机驱动、FAST-LIO）尚未验证。本机通过不代表 NX 生产验收通过。

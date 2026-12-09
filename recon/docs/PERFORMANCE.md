@@ -40,7 +40,7 @@ Rounds 2 and 3 took 43 minutes and lowered their solver cost by about 1.2% and 0
 
 ## Adopting a speed-up
 
-0. **GPU first** (project rule since 2026-12-03): every computation that has a GPU version runs on the GPU, and the GPU is not left idle; heavy iterative work does not stay on the CPU. A CPU-only setting is kept only as the fallback of machines without a GPU (the onboard computer). Compare devices with the same method on both, as below.
+0. **GPU first** (project rule since 2026-12-03): every computation that has a GPU version runs on the GPU, and the GPU is not left idle; heavy iterative work does not stay on the CPU. A CPU-only setting is kept only as the fallback of machines without a GPU (the onboard computer). Compare devices with the same method on both, as below. As of 2026-12-03 these steps have no GPU version in use: PNG decoding (torchvision and nvImageCodec decode PNG on the CPU), COLMAP triangulation, the Jacobian evaluation and Schur elimination inside Ceres (only the factorisation runs on the GPU), and the local BA of COLMAP's mapper below 50 images (the threshold cannot be changed from pycolmap).
 1. **Measure first**, with `recon times`, on a machine doing nothing else heavy. Run one pose stage at a time: the stages compete for the CPU quota, so timings of runs that overlapped are not comparable.
 2. **Write the prediction and the bar before running**: the expected time, and the quality change that would stop the adoption.
 3. **Change one thing per run.** Same video, same preset otherwise, same code version. Include a second run of the unchanged baseline: with several threads the BA is not bit-identical from run to run, and the difference between the two baseline runs is the noise every other comparison is read against.

@@ -115,7 +115,7 @@ recon run --config my_scene.yaml            # prepare → pose → depth → fus
 python3 -m viewer.tools.demo <导出目录>      # 启动服务并在浏览器中打开导出的场景
 ```
 
-七个阶段按顺序全部要跑，深度阶段需要 VGGT-Omega 权重。手机预设的取帧（`extract`）、训练宽度（`train.max_width`）和步速假设（`pose.metric.speed_mps`）见方法第 1、3 步。
+七个阶段按顺序全部要跑，深度阶段需要 VGGT-Omega 权重。视频怎么拍直接决定结果，见[手机视频拍摄指南](recon/docs/CAPTURE.md)。手机预设的取帧（`extract`）、训练宽度（`train.max_width`）和步速假设（`pose.metric.speed_mps`）见方法第 1、3 步。
 
 带外部位姿的无人机数据从 [`configs/drone_with_poses.yaml`](configs/drone_with_poses.yaml) 开始；输入契约与全部配置项见 [`recon/docs/INPUTS.md`](recon/docs/INPUTS.md)。
 
@@ -177,7 +177,7 @@ fly2twin/
 ├── viewer/                    # 浏览器查看器与演示工具
 ├── configs/                   # 配置示例（手机视频、带位姿无人机、纯图像、S380）
 ├── third_party/vggt-omega/    # VGGT-Omega 模型代码与推理入口
-├── scripts/ · tests/          # 链接检查与测试
+├── tests/                     # 测试
 └── licenses/ · requirements-lock/ · THIRD_PARTY_NOTICES.md
 ```
 

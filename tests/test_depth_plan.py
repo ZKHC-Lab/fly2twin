@@ -17,10 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_t17_windows_exact():
-    path = ROOT / 'Data/experiments/office_gs_02_20261019/T17/omega512/kf_T15A8/windows.json'
-    if not path.exists():
-        pytest.skip('office_gs_02 reference windows are local data, not distributed with the repository')
-    reference = json.loads(path.read_text())
+    # Keyframe indices of one office recording and the windows planned from them on 2026-10-19.
+    reference = json.loads((Path(__file__).parent / 'data/office_gs_02_windows.json').read_text())
     assert plan_windows(reference['keyframes']) == reference['windows']
 
 

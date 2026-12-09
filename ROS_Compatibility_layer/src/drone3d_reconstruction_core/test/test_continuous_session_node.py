@@ -577,6 +577,8 @@ class ProfileLoadingTest(unittest.TestCase):
 
     PACKAGE = Path(__file__).resolve().parents[1]
     WORKSPACE = PACKAGE.parents[1]
+    # Internal tools sit in tools/ at the repository root, which the public repository does not have.
+    REPO = WORKSPACE.parent
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -606,7 +608,7 @@ class ProfileLoadingTest(unittest.TestCase):
         return load_continuous_config(params)
 
     def test_bag_replay_profile_is_the_mainline_combination(self):
-        profiles = self.WORKSPACE / "tools/bag/profiles"
+        profiles = self.REPO / "tools/bag/profiles"
         if not profiles.is_dir():
             self.skipTest("tools/bag is not part of the public repository")
         config = self.load(profiles / "continuous_profile.yaml",
@@ -626,7 +628,7 @@ class ProfileLoadingTest(unittest.TestCase):
         self.assertEqual([role.role for role in config.roles], ["front", "down"])
 
     def test_nx_bench_profile_loads_with_frame_pose_placement(self):
-        profiles = self.WORKSPACE / "tools/nx_bench/profiles"
+        profiles = self.REPO / "tools/nx_bench/profiles"
         if not profiles.is_dir():
             self.skipTest("tools/nx_bench is not part of the public repository")
         config = self.load(profiles / "continuous_profile.yaml",
@@ -639,9 +641,10 @@ class ProfileLoadingTest(unittest.TestCase):
              config.reconstruct_frame_group_size, config.initial_inference_resolution),
             ("frame_pose", 40.0, "capture", True, 40, 5, 40, 384),
         )
-        bag = self.WORKSPACE / "tools/bag/profiles"
-        if not bag.is_dir():
-            return
+        bag = self.REPO / "tools/bag/profiles"
+        # Both profile sets are internal and travel together: with the bench profiles present, a missing
+        # bag-replay set would make the comparison below vanish while the test still passed.
+        self.assertTrue(bag.is_dir(), "tools/bag/profiles is missing next to tools/nx_bench/profiles")
         # How frames are picked, windowed, scaled and placed is the same on the bench as in bag replay.
         for name, keys in (
             ("capture_profile.front.yaml", (

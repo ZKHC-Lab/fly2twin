@@ -11,7 +11,7 @@ source devel/setup.bash
 bash src/drone3d_reconstruction_core/scripts/nx_step2_bringup.sh
 ```
 
-脚本默认的工作空间是它所在的部署目录。`tools/nx_bench/deploy_to_nx.py` 和台架配置里的路径写死为 NX 上的 `~/Drone_3D-01`：配置与 FAST-LIO 启动文件在
+脚本默认的工作空间是它所在的部署目录。仓库根目录的 `tools/nx_bench/deploy_to_nx.py` 和台架配置里的路径写死为 NX 上的 `~/Drone_3D-01`：配置与 FAST-LIO 启动文件在
 `~/Drone_3D-01/ROS_Compatibility_layer/run/nx_step2/`，VGGT-Omega 权重在 `~/Drone_3D-01/Data/Model/vggt_omega_1b_512.pt`。部署到别的目录时要改这些路径。
 
 脚本按已验证顺序启动，并自带幂等检查（已在运行/已在发 topic 就跳过）：

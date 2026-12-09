@@ -5,7 +5,7 @@
 #   roscore -> livox MID360 -> FAST-LIO -> Realsense -> body->camera TF
 #   -> production stack (capture + reconstruct + continuous session + web)
 # The production stack runs the mainline frame_pose placement from the
-# tools/nx_bench profiles; that profile has not been run on the NX yet.
+# tools/nx_bench profiles (repository root); that profile has not been run on the NX yet.
 #
 # With --external-odom TOPIC the FAST-LIO step is replaced by an externally
 # published nav_msgs/Odometry topic: our FAST-LIO is never started and the

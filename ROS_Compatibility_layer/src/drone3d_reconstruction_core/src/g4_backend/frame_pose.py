@@ -19,8 +19,8 @@ backend solves per-frame deviations as well as window scales.
 The numerics live in ``recon_core.scale``; the offline pipeline uses window scales.
 
 Windows in a component without any trajectory prior have no metric scale and
-stay pending. Experiment basis (testflight3 indoor, flight-out2 outdoor):
-Data/experiments/接手诊断_20261008/REPORT.md.
+stay pending. The experiments behind this were one indoor and one outdoor flight
+(testflight3, flight-out2).
 """
 from dataclasses import dataclass
 

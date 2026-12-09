@@ -4,7 +4,7 @@
 Ported from the research scripts lidar_generate.py (header, scan, odometry,
 voxel keys, trajectory, exact paired support), cloud_lidar31.py (prepare and
  global_reference), and promo_20261029/lidar_eval/evaluate.py (float32 NN).
-Historical sources live under Data/experiments; never imported at runtime.
+Those scripts are not part of this repository and are never imported at runtime.
 """
 
 import json

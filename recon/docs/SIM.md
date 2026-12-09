@@ -65,10 +65,3 @@ Verified: running `prepare --ceiling-z 2.95`, `pairs` and `eval` with default se
 ## License
 
 `recon/sim` is Apache-2.0 like the rest of this repository and contains no DiffDrone-PyTorch3D code; the camera-mount constants in `flight.py` are numbers measured from its drone model. DiffDrone-PyTorch3D is GPL-3.0. If you distribute a work that combines the two, the GPL-3.0 terms apply to that combination.
-
-## Evidence index
-
-Plain-text sources of the reference result (local, not part of the repository):
-
-- Data/experiments/promo_20261029/sim_v7/ — original 50/50 run (office_stats_v7.json, episodes_v7.npz)
-- Data/experiments/sim_port_20261110/ — bit-for-bit reproduction with `recon sim`

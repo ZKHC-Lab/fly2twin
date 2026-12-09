@@ -2,7 +2,7 @@
 
 2026-10-23 · Claude
 
-S380 上 FAST-LIO 机体系 `body` 到 RealSense 彩色光学系 `camera_color_optical_frame` 的静态外参原先有误：平移沿相机光轴偏了约 27 cm，旋转偏了约 1.2°。本文记录新值、怎么定出来的、验证数字，以及对在线和离线链路的影响。原始材料都在本地，只在文末证据索引中列出。
+S380 上 FAST-LIO 机体系 `body` 到 RealSense 彩色光学系 `camera_color_optical_frame` 的静态外参原先有误：平移沿相机光轴偏了约 27 cm，旋转偏了约 1.2°。本文记录新值、怎么定出来的、验证数字，以及对在线和离线链路的影响。
 
 ## 1. 新旧外参
 
@@ -14,7 +14,7 @@ S380 上 FAST-LIO 机体系 `body` 到 RealSense 彩色光学系 `camera_color_o
 - 新值下相机光心在机体原点前方约 5.7 cm、下方约 7.8 cm。原值是前方 33 cm，超过 S380 半个轴距（19 cm）。
 - 原值错在平移，旋转基本正确。“`body` 是雷达系转 25° 安装俯仰，所以要补 25°”这一假设已经检验过，会带来 25° 的旋转差，不成立。
 
-外参数值不在任何 yaml 里，只写在两处，常数相同：NX 台架由 `nx_step2_bringup.sh` 发布，bag 回放由 `tools/bag/replay_worker.py` 发布。G4 从快照记录的 `/tf_static` 条目读取外参。发布命令：
+NX 台架由 `nx_step2_bringup.sh` 发布外参，bag 回放由 `tools/bag/replay_worker.py` 发布；离线配置 `configs/s380.yaml` 和回放前检查 `tools/bag/check_bag.py` 用的是同一组值。G4 从快照记录的 `/tf_static` 条目读取外参。发布命令：
 
 ```bash
 rosrun tf2_ros static_transform_publisher \
@@ -102,13 +102,3 @@ office_gs_03 留出段低于 15 dB 的帧从 14 帧降到 4 帧（共 132 帧）
 - 新值下的其余离线基线：除第 4 节两次录制的点云和 3DGS 外，其余 3DGS 实验数字是原外参下的结果；
 - 局部厚度（面片指标）没有随外参下降的原因；
 - 修改版 FAST-LIO 的 `install_pitch_deg 25` 发布约定（只做过几何自检，源码未核）。
-
-## 证据索引（本机，不入 Git）
-
-实验根 `Data/experiments/quality_check_20261021/`：
-- `T28_lidar_3d_check.md`、`T28_result.md`：三维雷达比对与单轴扫描；
-- `T29_extrinsic.md`、`T29_result.md`：弱先验 BA 手眼标定、25° 假设检验、首轮验证；
-- `T30_extrinsic_refine.md`、`T30_result.md`：D435i–雷达配准、纯 SfM 手眼标定、留出验证与 3DGS。
-- `T31_rerun_new_extrinsic.md`、`T31_result.md`：新值下时间偏移重扫、先验 BA、整层点云与面片指标、office_gs_03 的 3DGS。
-- BA 与 LIO 中心偏离的首次计算在会话内完成，输入为各录制的 `cameras.npz` 与 P-MIX 位姿。
-- 雷达清理与局部参照代码在 `T25/`、`T27/`、`T28/`。

@@ -1,6 +1,6 @@
 # 网页漫游查看器
 
-2026-10-29 · three.js + Spark，静态部署，无 CDN。
+three.js + Spark，静态部署，无 CDN。在研发仓库根目录执行 `python3 -m viewer open /path/to/export --compare` 可在同一个可见工作台对照点云和 3DGS；纯静态部署仍用下面的入口。
 
 **启动**（仓库根执行）：`python3 -m http.server 8090 --bind 127.0.0.1`，打开 `http://127.0.0.1:8090/viewer/?manifest=/path/to/export/scene.json`。导出目录须在服务根内；需要 scene.json（采集相机、内参、训练走廊）及其 `preferred_model.path` 指向的完整 SH Gaussian PLY。可选 `web_assets` 指向 SPZ 分档；不能仅提供 DC SPLAT。契约见 [INPUTS](../recon/docs/INPUTS.md#display-contract-scene-schema-v2)。
 
@@ -58,10 +58,12 @@ python3 -m viewer.tools.demo /path/to/office/export /path/to/room/export \
 
 自检用 playwright-core 有头运行每个场景，保持传入的模式：加载成功且无 pageerror/console error、实际 GPU 非软件渲染；自由漫游时 guard 必须为 false。等待开场完成后实际按 W 3 秒、R 2 秒，位移须大于 0.05 场景单位，最终 corridorDistance 须大于 0.3；引导模式检查 guard=true 和移动，明确跳过离开走廊判据。场景有 `cloud` 时再按 V，等点云加载完成。每场景保存两张截图（有点云时三张），全部通过退出 0。画面是否正立仍需目检，工具不会把启动参数当成独显证据。共享 GPU 时应由调用方用自己的 GPU 排队器包装整个检查命令。
 
+**演示前**：先换一个端口跑一遍 `--check`，亲自看输出的截图：场景是正的，起点不糊，GPU 不是软件渲染。向观众说明场景来自哪次采集、用的哪个模型、测试指标是多少；离采集路线越远画面越糊，演示以拍到过的区域为主。场景是歪的，说明导出包没有 `world_up`（旧版本导出的），重新导出一次即可。演示期间不要在同一块显卡上跑别的任务，也不要动演示端口上的服务和演示用的文件。
+
 ## 视角与验收
 
 **初始视角**：scene.json 顶层 `initial_view`（`position`、`target`，世界坐标）；没有时自动选沿采集路线视野最开阔的训练视角（前方 25° 内、1–6 m 处其他相机最多）。自由漫游直接停在该视角，并清除采集相机的横滚以保持竖直；引导模式保留校准姿态与开场采集路线动画。
 
 **验收**：`npm install --prefix viewer/tools`；`node viewer/tools/verify_scene.cjs <服务根> <scene.json绝对路径> <结果.json> 'droneUrl=/other/drone.glb'`，最后一项可省略。服务根下必须有 viewer 和导出目录；工具自带回环 HTTP 服务，有头 Edge（`CHROME` 可换可执行文件），输出实际 GPU、控制台错误、GLB URL/HTTP/网格数与场景/飞行两张 PNG。`CHROME_ARGS='["--use-angle=gl-egl"]'` 可配上述 PRIME 环境验独显；默认不强制 GPU。静态检查：`for f in viewer/src/*.js; do node --check "$f"; done`。
 
-**操作与限制**：WASD/R/F 移动，鼠标拖动转向，Tab 飞行，P 巡航，V 切换 3DGS / 点云（scene.json 有 `cloud` 时），G 切换默认开启的采集走廊引导。需 HTTP/WebGL2；软件渲染默认阻止加载。支持多个导出场景切换，导航只有包围盒、没有表面占据碰撞；离开采集视角会糊，飞行不是飞控仿真。可选压缩：安装 recon、NumPy/SciPy 后执行 `python3 -m viewer.tools.prepare_web --scene /path/to/export/scene.json`，写入同目录 scene-web.json 和三档 SPZ，不覆盖原 manifest；仅支持 SH3 输入，低/中档为有损 SH2，需自行复核画质。
+**操作与限制**：WASD/R/F 移动，Q/E 或鼠标拖动转向，左 Shift 加速，Tab 飞行（飞行时空格 / 左 Shift 升降），P 巡航，V 切换 3DGS / 点云（scene.json 有 `cloud` 时），G 切换默认开启的采集走廊引导，T 显示或隐藏采集轨迹，H 隐藏界面，多场景时 `[` `]` 切换场景。需 HTTP/WebGL2；软件渲染默认阻止加载。支持多个导出场景切换，导航只有包围盒、没有表面占据碰撞；离开采集视角会糊，飞行不是飞控仿真。可选压缩：安装 recon、NumPy/SciPy 后执行 `python3 -m viewer.tools.prepare_web --scene /path/to/export/scene.json`，写入同目录 scene-web.json 和三档 SPZ，不覆盖原 manifest；仅支持 SH3 输入，低/中档为有损 SH2，需自行复核画质。

@@ -53,10 +53,3 @@ recon lidar-reference --bag recording.bag --out reference.npz \
 需要同一次录制的 Livox CustomMsg 与 LIO nav_msgs/Odometry ROS1 bag，输入融合点必须已经位于该次录制的 LIO 世界系，单位米。不同录制或 FAST-LIO 重启后的参照不可直接混用。世界轴、尺度或外参错误不会在评测时自动修正。
 
 参照本身依赖 LIO，不是独立位姿真值；相同 LIO 位姿放置的点云可能受偏向。重访过滤也排除稀疏重访的真实表面；5 cm 采样有有限底限。不同录制的数字不能直接比较算法优劣。本模块不提供局部点到平面误差、光轴深度分层或完整度。
-
-## 证据索引
-
-以下仅为本地来源标注。
-
-- 原语：`Data/experiments/quality_check_20261021/T25/lidar_generate.py`。
-- 流式合格记录路径：`Data/experiments/quality_check_20261021/T31/cloud_lidar31.py`。

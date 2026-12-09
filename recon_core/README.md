@@ -1,7 +1,7 @@
 # recon_core
 
 机载端（ROS，Python 3.8）和离线端（Python 3.10）共用的数值核心，只依赖 NumPy / SciPy；读 RGB 时才导入 OpenCV。
-约定：位姿是相机到世界的 4×4 矩阵（OpenCV 光轴：右、下、前），世界系为米制、Z 轴向上，深度是沿光轴的米制 z。手机视频例外：“米”来自相机高度 1.4 m 的假设，上方是拟合的地面法向，不是 Z。
+约定：位姿是相机到世界的 4×4 矩阵（OpenCV 光轴：右、下、前），世界系为米制、Z 轴向上，深度是沿光轴的米制 z。手机视频预设假定走动时的中位速度为 1 m/s，据此换算成米；上方向默认从相机运动估计，不一定是 Z 轴（见 [位姿参数](../recon/docs/INPUTS.md)）。
 
 | 模块 | 内容 |
 | --- | --- |
@@ -74,7 +74,3 @@ python3 -m unittest discover -s recon_core/tests -t .   # ROS 环境
 ```
 
 ROS 构建通过 `ROS_Compatibility_layer/src/drone3d_reconstruction_core/src/recon_core` 符号链接把本包装进 catkin，测试随 `catkin_make run_tests` 运行。
-
-## 证据索引
-
-- 回访约束：Data/experiments/whitebox_20261112/ 的 REPORT.md（“不用学习，按窗口对齐”起的各节）、window_align_delivery.py（模式 core）、jobs/core-check/out.log、runs/wa_real/core_*.json、export_check/（产品路径导出与评测）；各采集的雷达图在 Data/experiments/capture_gap_20261112/map_0{1,2,3}.npz、whitebox_20261112/runs/wa_real/map_ctrl_wall_01.npz、promo_20261029/lidar_eval/lidar_reference_clean.npz

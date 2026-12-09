@@ -115,7 +115,7 @@ recon run --config my_scene.yaml            # prepare → pose → depth → fus
 python3 -m viewer.tools.demo <export_dir>   # serve the exported scene and open it in a browser
 ```
 
-All seven stages run in order; the depth stage needs the VGGT-Omega weights. Frame selection (`extract`), training width (`train.max_width`) and the walking-speed assumption (`pose.metric.speed_mps`) of the phone preset are described in steps 1 and 3 of the method.
+All seven stages run in order; the depth stage needs the VGGT-Omega weights. How the video is shot decides the result: see the [capture guide](recon/docs/CAPTURE.md) (in Chinese). Frame selection (`extract`), training width (`train.max_width`) and the walking-speed assumption (`pose.metric.speed_mps`) of the phone preset are described in steps 1 and 3 of the method.
 
 For drone data with external poses, start from [`configs/drone_with_poses.yaml`](configs/drone_with_poses.yaml). The input contract and every configuration key are documented in [`recon/docs/INPUTS.md`](recon/docs/INPUTS.md).
 
@@ -177,7 +177,7 @@ fly2twin/
 ├── viewer/                    # Browser viewer and demo tools
 ├── configs/                   # Example configurations (phone video, drone with poses, image only, S380)
 ├── third_party/vggt-omega/    # VGGT-Omega model code and inference entry
-├── scripts/ · tests/          # Link check and test suite
+├── tests/                     # Test suite
 └── licenses/ · requirements-lock/ · THIRD_PARTY_NOTICES.md
 ```
 

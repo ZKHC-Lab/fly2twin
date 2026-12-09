@@ -1125,6 +1125,9 @@ class ContinuousSessionTest(unittest.TestCase):
             self.assertEqual(start.call_count,1)
             self.assertEqual(service.diagnostics_snapshot()["g4"]["state"],"optimizing")
             service.stop_all()
+            self.assertEqual(service.get_status().state, SESSION_DRAINING)
+            process.close.assert_not_called()
+            service.stop_all()  # second STOP does not wait for G4
             process.close.assert_called_once()
 
     def test_g4_frame_pose_session_output_is_pinned(self):
@@ -1749,6 +1752,49 @@ class ContinuousSessionTest(unittest.TestCase):
         service._capture_done.set()
         service._drain_then_stop(service._session_id)
         self.assertEqual(stops, [3])
+
+    def idle_session_with_g4(self, state, count):
+        service = self.make_session(backend=FakeBackend())
+        service._session_id = "s" + "0" * 16
+        service._state = SESSION_RUNNING
+        service._formal_windows = 3
+        service._capture_done.set()
+        g4 = mock.Mock()
+        g4.status.return_value = {"state": state, "window_count": count}
+        service._g4_process = g4
+        return service, g4
+
+    def test_stop_empty_queue_waits_for_g4(self):
+        service, g4 = self.idle_session_with_g4("ready", 2)
+        code, message = service.stop_all()
+        self.assertEqual(code, 0)
+        self.assertIn("waiting for the map backend to publish all windows", message)
+        self.assertIn("STOP again to stop now", message)
+        self.assertEqual((service._state, g4.close.called), (SESSION_DRAINING, False))
+        g4.status.return_value = {"state": "ready", "window_count": 3}
+        self.wait_until(lambda: service._state == SESSION_STOPPED)
+        g4.close.assert_called_once_with()
+
+    def test_stop_empty_queue_with_current_g4_stops_immediately(self):
+        service, g4 = self.idle_session_with_g4("ready", 3)
+        with mock.patch.object(service, "_drain_then_stop") as drain:
+            self.assertEqual(service.stop_all()[0], 0)
+            self.assertEqual(service._state, SESSION_STOPPED)
+            drain.assert_not_called()
+        g4.close.assert_called_once_with()
+
+    def test_stop_empty_queue_with_failed_g4_records_incomplete(self):
+        for state in ("error", "stopped"):
+            with self.subTest(state=state):
+                service, g4 = self.idle_session_with_g4(state, 2)
+                with mock.patch.object(service, "_write_journal") as journal:
+                    self.assertEqual(service.stop_all()[0], 0)
+                    self.wait_until(lambda: service.get_status().state == SESSION_STOPPED)
+                    journal.assert_any_call({
+                        "event": "session_drain_g4_incomplete", "session_id": service._session_id,
+                        "formal_windows": 3, "g4_state": state, "g4_window_count": 2, "g4_error": "",
+                    })
+                g4.close.assert_called_once_with()
 
     def test_stop_below_the_disk_redline_says_what_it_waits_for(self):
         # Independent review 2026-11-28: below the red line no window starts and STOP waits for the queue.

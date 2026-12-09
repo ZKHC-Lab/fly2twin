@@ -200,6 +200,15 @@ body.clean #shade {
   opacity: 0;
   pointer-events: none;
 }
+/* Embedded in the workbench: the parent owns navigation and chrome, so keep only
+   the canvas, loading progress and the error message. */
+body.embed .hud,
+body.embed #shade {
+  display: none;
+}
+body.embed {
+  background: #0c1420;
+}
 #error {
   position: absolute;
   top: 45%;

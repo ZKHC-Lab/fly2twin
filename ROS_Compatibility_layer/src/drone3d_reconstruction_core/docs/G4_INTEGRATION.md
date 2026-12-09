@@ -47,7 +47,7 @@ G4 连续三窗采集失败后暂停。单次源间隔异常允许后续窗口�
 静态 TF 缓存保留有界的完整静态图。部署端必须提供机体到相机的固定安装外参。
 定位弱或不可观测的分量保留为待定，不作为已放置点云发布。
 首个地图尚未完成时，Web 显示待定状态。
-`STOP_ALL`（Web“停止”）在 `per_window` 下有窗口排队或正在重建时，只停止采集：没采满的窗口作取消处理（不计失败），会话进入 `DRAINING`，继续重建队列，全部完成后自动走停止流程到 `STOPPED`；`DRAINING` 期间拒绝 START、PAUSE，资源保护暂停时等待人工 RESUME（恢复后回到 `DRAINING`，不再采集）。`DRAINING` 时再发一次 `STOP_ALL`（Web“立即停止”），或者队列为空，或者故障暂停状态下，立即停止并删除还没重建的窗口快照。节点退出时同样立即停止。最终停止时结束会话拥有的 G4 进程。
+`STOP_ALL`（Web“停止”）在 `per_window` 下有窗口排队或正在重建，或者 G4 还没把全部成功窗口发布进地图时，只停止采集：没采满的窗口作取消处理（不计失败），会话进入 `DRAINING`，继续重建队列，全部完成并等 G4 发布含全部成功窗口的修订后，自动走停止流程到 `STOPPED`。等 G4 最多 600 s；G4 报错或已退出时不等，journal 里记一条 `session_drain_g4_incomplete`。`DRAINING` 期间拒绝 START、PAUSE，资源保护暂停时等待人工 RESUME（恢复后回到 `DRAINING`，不再采集）。`DRAINING` 时再发一次 `STOP_ALL`（Web“立即停止”），或者队列为空且 G4 已发布全部成功窗口，或者故障暂停状态下，立即停止并删除还没重建的窗口快照。节点退出时同样立即停止。最终停止时结束会话拥有的 G4 进程。
 Linux 下父进程异常退出会终止后台进程。
 后台进程退出后，下一个正式窗口可重新启动它。
 代码或配置发生改变的缓存需要使用新的会话输出目录。
@@ -147,6 +147,7 @@ worker → 正式记录 → 本后端 → Web 全链运行（RTX 5060 笔记本�
 | 室外 flight-out2（0.5×） | 5 Hz + 运动关键帧 | 25 / 760 | 4.5 cm | 12.6 cm | 0.2% | 78.1% | 4.51 m |
 
 - 全部窗口取得 RGB 时刻定位并发布；Web 读到的修订哈希与后端 `latest.json` 一致，点云覆盖全部窗口。
+- 室外回放用的是派生 bag：原 bag 有一个 LZ4 压缩块无法用 `rosbag play` 解开，派生包只保留每 3 帧中的 1 帧彩色图、里程计和坐标变换（TF）。
 - 室外模型输入为 384×224（1280×720 源图），内参来自配置。
 - worker 墙钟每 40 帧窗中位 4.1–4.7 s；关键帧实时回放无积压。时间采样 5 Hz 时 5.1% 的尺度误差中位、最大 27.7%
   来自窗内运动太短（边本身误差中位 0.58%），调权重无效，按运动选帧解决。
@@ -245,15 +246,3 @@ LIO 更多（残差 / 运动范围中位 0.073，Omega 0.039），GIANT 最差�
 - 实机传感器同时运行（Livox、FAST-LIO、RealSense 与本栈共存）；CameraInfo 与时间偏移需在目标设备上测定；较高飞行高度（GNSS 位姿）。
 - DA3 在 NX 上的推理时间与显存；30 m 以上距离的深度精度（D435i 只覆盖 0.3–4 m）。
 - `geometry_accepted` 仍为 false。
-
-分辨率与深度来源证据（本机，不入 Git）：`Data/experiments/接手诊断_20261008/tasks/T01_result.md`（分辨率，含 NX 计时）、
-`T06_result.md` 与 `T06/`（深度来源部署口径）、`T10_result.md` 与 `T10/`（同一像素集、内部 / 边缘分区、清晰 / 模糊分档的
-深度评测与边缘对齐）、`T11_result.md`（跨视深度不一致）。
-NX 回放证据：`Data/experiments/接手诊断_20261008/nx_replay_tf3*/`（运行目录、诊断 bag、snap_front 帧表）、`gap_check.py`（交接漏帧判定）；
-融合注意力构建与质量对照：`Data/experiments/nx_fused_attention_20261014/`；封存计时：`Data/experiments/attention_gap_20261014/RESULTS.md`。
-
-证据索引（本机，不入 Git）：`Data/experiments/接手诊断_20261008/REPORT.md`（全部实验与数值），
-同目录 `validate_ros_backend.py`（正式后端真数据验证）、`sweep_eval.py`（窗口长度）、`k_compare.py`（内参）、
-`offset_fine.py`（时间偏移）；真实回放在同目录 `ros_replay/`（5 Hz、2 Hz）、`ros_replay_kf/`（关键帧）、`ros_replay_fo2/`（室外），
-评测脚本 `eval_ros_replay.py`、尺度诊断 `replay_scale_probe.py`、`scale_weighting.py`；室外回放使用
-`Data/bag/derived/flight-out2_color10hz_odom_tf.bag`（原 bag 有一个 LZ4 块 `rosbag play` 解不开，派生 bag 只含彩色图每 3 帧 1 帧、里程计与 TF）。

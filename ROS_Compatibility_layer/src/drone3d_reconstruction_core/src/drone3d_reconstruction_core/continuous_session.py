@@ -714,8 +714,9 @@ class ContinuousSession:
         """STOP. With windows queued or reconstructing (per_window), the first STOP
         only stops capture and the session reconstructs the queue before it stops
         (DRAINING); the NX reconstructs several times slower than it captures, so
-        deleting the queue would lose most of a flight. STOP again while DRAINING,
-        STOP with nothing queued, or ``discard_queue`` stops at once and discards
+        deleting the queue would lose most of a flight. Even with no queue, wait for
+        G4 to publish the successful windows. STOP again while DRAINING or
+        ``discard_queue`` stops at once and discards
         unfinished windows.
         """
         drain = None if discard_queue else self._begin_drain()
@@ -730,9 +731,14 @@ class ContinuousSession:
                 or self._capture_stopped
                 or self._fatal_oom
                 or self._state not in (SESSION_RUNNING, SESSION_PAUSED, SESSION_DISK_PAUSED)
-                or not (self._fifo or self._running_window is not None or self._active_job_id is not None)
             ):
                 return None
+            if not (self._fifo or self._running_window is not None or self._active_job_id is not None):
+                if self._g4_process is None or not self._formal_windows:
+                    return None
+                status = self._g4_process.status()
+                if status.get("state") == "ready" and int(status.get("window_count") or 0) >= self._formal_windows:
+                    return None
             self._capture_stopped = True
             self._state = SESSION_DRAINING
             client = self._capture_client
@@ -756,6 +762,11 @@ class ContinuousSession:
         threading.Thread(
             target=self._drain_then_stop, args=(session_id,), name="drain", daemon=True
         ).start()
+        if not remaining:
+            return 0, (
+                "capture stopped; waiting for the map backend to publish all windows "
+                "before the session stops (STOP again to stop now)"
+            )
         return 0, (
             f"capture stopped; reconstructing {remaining} remaining window(s) before "
             "the session stops (STOP again to discard them and stop now)"
