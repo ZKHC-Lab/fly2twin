@@ -47,7 +47,7 @@
 | --- | --- | --- |
 | **无人机增量重建 · 机载** | [`ROS_Compatibility_layer/`](ROS_Compatibility_layer/README.md) | ROS1 Noetic：相机采集与运动关键帧、40 帧分窗 VGGT-Omega 推理、按位姿来源逐帧放置、增量更新的多视融合点云、交付包，以及落地后的全局 BA。 |
 | **无人机增量重建 · 离线** | [`recon/`](recon/README.md)、[`recon_core/`](recon_core/README.md) | 可替换的位姿来源、图像 BA、VGGT-Omega 深度、窗口尺度估计、多视一致性融合、3DGS 训练与评测、场景导出、激光雷达参照精度评测，以及面向导出场景的运镜与成片工具。 |
-| **可交互孪生场景** | [`viewer/`](viewer/README.md) | 浏览器查看器：第一人称漫游、操控无人机、3DGS / 点云切换、沿采集路线巡航、多场景演示。查看端无需安装。 |
+| **可交互孪生场景** | [`viewer/`](viewer/README.md) | 浏览器查看器：第一人称漫游、操控无人机、3DGS / 点云切换、沿采集路线巡航、多场景演示。查看端无需安装。[三维工作台](viewer/studio/README.md)可并排对照点云和 3DGS，第二个终端或 AI Agent 可控制同一个可见页面。 |
 | **可微视觉飞行** | [`recon/sim/`](recon/docs/SIM.md)；训练在 [DiffDrone-PyTorch3D](https://github.com/kirkchinese/Diffable_Drone_Pytorch3D) | 轻量策略网络读入 48×64 深度图，直接输出加速度指令，经可微动力学端到端训练。`recon sim` 把导出的场景整理成飞行空间、采样起终点，闭环飞行策略。 |
 
 窗口尺度求解与多视融合在机载端和离线端是同一份实现（`recon_core`，只依赖 NumPy / SciPy，Python 3.8 与 3.10 均可运行）。
@@ -113,6 +113,7 @@ python -m pip install -e '.[core,train]'
 cp configs/phone_video.yaml my_scene.yaml   # 填写 video、depth.weights 与 output
 recon run --config my_scene.yaml            # prepare → pose → depth → fuse → train → eval → export
 python3 -m viewer.tools.demo <导出目录>      # 启动服务并在浏览器中打开导出的场景
+python3 -m viewer open <导出目录> --compare  # 并排对照点云和 3DGS
 ```
 
 七个阶段按顺序全部要跑，深度阶段需要 VGGT-Omega 权重。视频怎么拍直接决定结果，见[手机视频拍摄指南](recon/docs/CAPTURE.md)。手机预设的取帧（`extract`）、训练宽度（`train.max_width`）和步速假设（`pose.metric.speed_mps`）见方法第 1、3 步。
@@ -174,7 +175,7 @@ fly2twin/
 ├── ROS_Compatibility_layer/   # 机载 ROS1 工作空间：采集、分窗推理、在线地图、交付包、BA
 ├── recon/                     # 离线流程：位姿、BA、深度、融合、3DGS、导出、评测、成片、仿真评测
 ├── recon_core/                # 机载与离线共用的数值核心（窗口尺度、融合）
-├── viewer/                    # 浏览器查看器与演示工具
+├── viewer/                    # 三维工作台、浏览器查看器与演示工具
 ├── configs/                   # 配置示例（手机视频、带位姿无人机、纯图像、S380）
 ├── third_party/vggt-omega/    # VGGT-Omega 模型代码与推理入口
 ├── tests/                     # 测试

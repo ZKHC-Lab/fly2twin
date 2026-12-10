@@ -1,6 +1,6 @@
 # 网页漫游查看器
 
-three.js + Spark，静态部署，无 CDN。在研发仓库根目录执行 `python3 -m viewer open /path/to/export --compare` 可在同一个可见工作台对照点云和 3DGS；纯静态部署仍用下面的入口。
+three.js + Spark，静态部署，无 CDN。要并排对照点云和三维高斯（3DGS），用[三维工作台](#三维工作台)；纯静态查看器按下面的方式启动。
 
 **启动**（仓库根执行）：`python3 -m http.server 8090 --bind 127.0.0.1`，打开 `http://127.0.0.1:8090/viewer/?manifest=/path/to/export/scene.json`。导出目录须在服务根内；需要 scene.json（采集相机、内参、训练走廊）及其 `preferred_model.path` 指向的完整 SH Gaussian PLY。可选 `web_assets` 指向 SPZ 分档；不能仅提供 DC SPLAT。契约见 [INPUTS](../recon/docs/INPUTS.md#display-contract-scene-schema-v2)。
 
@@ -22,6 +22,15 @@ microsoft-edge --user-data-dir="$HOME/.cache/drone-viewer-edge" --use-angle=gl-e
 `url` 相对 scene.json；`scale` 为正的等比倍数，默认 1；`rotationDeg` 为 XYZ Euler 角（度），`offset` 为飞行机体局部坐标偏移（场景单位），均默认 `[0,0,0]`。变换顺序为缩放→旋转→偏移，目标方向 +Y 向上、−Z 机头。URL 查询项 `droneUrl`（相对页面）、`droneScale`、`droneRotation=0,90,0`、`droneOffset=0,0,0` 逐项优先覆盖。自定义 GLB 默认不添加旋翼盘；可选 `droneModel.metaUrl`（相对 scene.json）提供 `motor_centers` 与 `rotor_radius_m`，二者均用模型变换前单位。
 
 **多场景与自由漫游**：`?manifest=/a/scene.json,/b/scene.json` 同时载入多个场景，页面上方按钮或 `[` `]` 切换，`&scene=<id>` 指定起始场景；`&guided=0` 关闭采集走廊吸附（G 键切换）。scene.json 可选字段：`id`、`name`、`subtitle`；`bounds`（`min`/`max`，源世界坐标，点云每轴 0.5/99.5 分位范围）；`world_up`（源世界竖直方向，非 Z-up 的场景如图像位姿 SfM 用拟合地面法向，查看器整体旋转到竖直）；`cloud`（点云 PLY，相对 scene.json，`recon run` 的导出阶段默认写 `cloud.ply`；须为 binary little-endian，含 x/y/z 与 red/green/blue），有它时按 V 在 3DGS 与点云之间切换，相机位置不变，点云模式用 58° 视场而不是采集内参。有 bounds 时查看器将其转换到显示坐标后外扩 `?margin=`，默认 1.5 场景单位，再把起始视角周围 ±0.5 单位并进去（起始视角是训练相机，所在处一定是空的，不会被推开；其他训练相机不扩大边界）；没有 bounds 时仍按采集相机外扩 1 m，margin 不影响旧回退。`initial_view`（`position`、`target`，可带 `quaternion`）指定自由漫游的起始视角；`recon run` 的导出阶段会写它，没有时查看器自己挑。没有 `quaternion` 时朝向按给定的位置和目标点算，位置被边界推开也不改变朝向。
+
+## 三维工作台
+
+在仓库根目录运行，工作台的两个视口可从同一机位查看点云和 3DGS。
+
+- 打开并排对照：`python3 -m viewer open /path/to/export --compare`
+- 只检查输入，不打开浏览器：`python3 -m viewer inspect /path/to/export --json`
+
+选取场景、控制镜头和截图见[工作台说明](studio/README.md)。
 
 ## 演示
 

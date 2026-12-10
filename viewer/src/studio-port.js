@@ -9,7 +9,7 @@
 import * as THREE from "three";
 
 // Shared gesture constants with the workbench's point-cloud camera
-// (tools/studio/web/points-camera.mjs), so a gesture forwarded to
+// (viewer/studio/web/points-camera.mjs), so a gesture forwarded to
 // either representation moves both by the same amount.
 export const ROTATE_RADIANS_PER_PIXEL = 0.006;
 export const PAN_FRACTION_PER_PIXEL = 0.0015;

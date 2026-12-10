@@ -47,7 +47,7 @@ Incremental drone reconstruction · Interactive digital twin · Differentiable v
 | --- | --- | --- |
 | **Incremental drone reconstruction — onboard** | [`ROS_Compatibility_layer/`](ROS_Compatibility_layer/README.md) | ROS1 Noetic. Camera capture with motion-based keyframes, 40-frame VGGT-Omega windows, per-frame placement with the pose source, an incrementally updated multi-view point cloud, a delivery package, and post-flight global bundle adjustment. |
 | **Incremental drone reconstruction — offline** | [`recon/`](recon/README.md), [`recon_core/`](recon_core/README.md) | Pluggable pose providers, image bundle adjustment, VGGT-Omega depth, window scale estimation, multi-view consistent fusion, 3DGS training and evaluation, scene export, LiDAR-referenced accuracy evaluation, and a camera-path / video toolkit for exported scenes. |
-| **Interactive digital twin** | [`viewer/`](viewer/README.md) | Browser viewer for exported scenes: first-person roaming, drone piloting, 3DGS / point-cloud toggle, route cruise along the capture path, and multi-scene demos. No installation on the viewing side. |
+| **Interactive digital twin** | [`viewer/`](viewer/README.md) | Browser viewer for exported scenes: first-person roaming, drone piloting, 3DGS / point-cloud toggle, route cruise along the capture path, and multi-scene demos. No installation on the viewing side. The [3D workbench](viewer/studio/README.md) shows point clouds and 3DGS side by side; a second terminal or an AI agent can control the same visible page. |
 | **Differentiable visual flight** | [`recon/sim/`](recon/docs/SIM.md); training in [DiffDrone-PyTorch3D](https://github.com/kirkchinese/Diffable_Drone_Pytorch3D) | A lightweight policy maps a 48×64 depth image directly to acceleration commands and is trained end to end through differentiable dynamics. `recon sim` turns an exported scene into a flight volume, samples start/goal pairs and flies the policy in closed loop. |
 
 The window-scale solver and multi-view fusion are a single implementation shared by the onboard and offline sides (`recon_core`, NumPy/SciPy only, runs on Python 3.8 and 3.10).
@@ -113,6 +113,7 @@ Toolchain details (CUDA headers for gsplat, GPU architecture) are in [`recon/doc
 cp configs/phone_video.yaml my_scene.yaml   # set `video`, `depth.weights` and `output`
 recon run --config my_scene.yaml            # prepare → pose → depth → fuse → train → eval → export
 python3 -m viewer.tools.demo <export_dir>   # serve the exported scene and open it in a browser
+python3 -m viewer open <export_dir> --compare  # compare the point cloud and 3DGS side by side
 ```
 
 All seven stages run in order; the depth stage needs the VGGT-Omega weights. How the video is shot decides the result: see the [capture guide](recon/docs/CAPTURE.md) (in Chinese). Frame selection (`extract`), training width (`train.max_width`) and the walking-speed assumption (`pose.metric.speed_mps`) of the phone preset are described in steps 1 and 3 of the method.
@@ -174,7 +175,7 @@ fly2twin/
 ├── ROS_Compatibility_layer/   # Onboard ROS1 workspace: capture, windowed inference, online map, delivery, BA
 ├── recon/                     # Offline pipeline: poses, BA, depth, fusion, 3DGS, export, evaluation, reel, sim
 ├── recon_core/                # Numerical core shared by onboard and offline (window scale, fusion)
-├── viewer/                    # Browser viewer and demo tools
+├── viewer/                    # 3D workbench, browser viewer and demo tools
 ├── configs/                   # Example configurations (phone video, drone with poses, image only, S380)
 ├── third_party/vggt-omega/    # VGGT-Omega model code and inference entry
 ├── tests/                     # Test suite

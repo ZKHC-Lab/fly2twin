@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>点云并排对比</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#080e16;color:#e7eef7;font:14px/1.5 system-ui,"Noto Sans CJK SC",sans-serif;height:100vh;display:flex;flex-direction:column}
+header{background:#111b28;padding:12px 18px;border-bottom:1px solid #314357;display:flex;gap:16px;align-items:center;flex-wrap:wrap}h1{font-size:19px;margin:0 auto 0 0}label{display:inline-flex;gap:7px;align-items:center;white-space:nowrap}select,button,a{font:inherit;color:#e7eef7;background:#1c2c3e;border:1px solid #33475c;border-radius:5px;padding:6px 9px}button,select{cursor:pointer}button:hover{border-color:#59c6d4}a{text-decoration:none;white-space:nowrap}input[type=range]{width:90px;accent-color:#67d0d8}input[type=checkbox]{accent-color:#67d0d8}main{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);flex:1;min-height:0}section{min-width:0;display:flex;flex-direction:column}section+section{border-left:2px solid #314357}.bar{display:flex;align-items:center;gap:8px;padding:10px 12px;background:#132030}.bar select{flex:1;min-width:0}.bar b{color:#8cd9dd}iframe{width:100%;flex:1;min-height:0;border:0}footer{padding:5px 16px;color:#9aadc1;background:#111b28;font-size:12px}#error{color:#ffb18c}
+</style>
+<header>
+ <h1 id="title">点云并排对比</h1>
+ <label><input id="sync" type="checkbox" checked>同步视角</label>
+ <label><input id="trajectoryEnabled" type="checkbox" checked>显示轨迹</label>
+ <label><input id="syncFilters" type="checkbox" checked>同步来源筛选</label>
+ <label><input id="pickMode" type="checkbox">点选来源</label>
+ <button id="resetFilters">重置筛选</button>
+ <label>密度<select id="density"><option value="full">完整点云 · 100%</option><option value="preview">快速预览</option></select></label>
+ <label>颜色<select id="color"><option value="0">RGB</option><option value="1">窗口着色</option><option value="2">时间组着色</option></select></label>
+ <label>点大小<input id="size" type="range" min="0.6" max="4" step="0.1" value="1.5"><span id="sizeval">1.5</span></label>
+ <button id="reset">统一对照视角</button>
+ <button id="clearCache">释放缓存</button>
+</header>
+<main>
+ <section><div class="bar"><b>左侧</b><select id="left" aria-label="左侧结果"></select><button id="leftControls">来源筛选</button><a id="leftOpen" target="_blank" rel="noopener">单独打开</a></div><iframe id="leftFrame" title="左侧点云"></iframe></section>
+ <section><div class="bar"><b>右侧</b><select id="right" aria-label="右侧结果"></select><button id="rightControls">来源筛选</button><a id="rightOpen" target="_blank" rel="noopener">单独打开</a></div><iframe id="rightFrame" title="右侧点云"></iframe></section>
+</main>
+<footer>轨迹穿透点云显示；每段绿点为起点、红点为终点，不同分量不连线。拖动任一侧旋转，右键平移，滚轮缩放。同步视角同时控制两侧相机。来源筛选可组合窗口、原始帧范围与时间组。完整模式保留全部符合条件的点。开启点选后单击可定位原图。<span id="error"></span></footer>
+<script src="compare.js"></script>
+</html>

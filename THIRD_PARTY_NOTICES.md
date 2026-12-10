@@ -2,7 +2,7 @@
 
 2026-11-03
 
-Original code of this repository is released by ZKHC under the Apache-2.0 [license](LICENSE). The repository bundles one third-party model implementation, VGGT-Omega in `third_party/vggt-omega/` under its own license, and the browser libraries in `viewer/vendor/`. It bundles no model weights, datasets, ROS stack or simulator source.
+Original code of this repository is released by ZKHC under the Apache-2.0 [license](LICENSE). The repository bundles one third-party model implementation, VGGT-Omega in `third_party/vggt-omega/` under its own license, and the browser libraries in `viewer/vendor/`; `quaternionFromUnitVectors` in `viewer/studio/web/points-coords.mjs` is adapted from three.js. It bundles no model weights, datasets, ROS stack or simulator source.
 
 | Component | Integration | License / remaining review |
 | --- | --- | --- |
@@ -18,7 +18,7 @@ Original code of this repository is released by ZKHC under the Apache-2.0 [licen
 | VGGT-Omega | Bundled in `third_party/vggt-omega/`: upstream model code plus this project's inference entry, worker and result-validator scripts; weights are downloaded by the user | FAIR Noncommercial Research License ([`third_party/vggt-omega/LICENSE`](third_party/vggt-omega/LICENSE)), including usage restrictions and restrictions on commercial outputs; the whole directory and the pipeline outputs that use it are not commercially unrestricted |
 | torchmetrics / LPIPS / AlexNet | Optional evaluation | torchmetrics Apache-2.0; model/backbone/linear-weight rights must be separately archived |
 | rosbags / numba | Optional `lidar` dependency group; LiDAR reference builder reads ROS1 bags | rosbags Apache-2.0; numba BSD-2-Clause |
-| three.js, Spark, fflate, spz | Vendored browser libraries in `viewer/vendor/` | MIT; license files kept next to each library |
+| three.js, Spark, fflate, spz | Vendored browser libraries in `viewer/vendor/`; `quaternionFromUnitVectors` in `viewer/studio/web/points-coords.mjs` is adapted from three.js | MIT; license files kept next to each library |
 | DiffDrone-PyTorch3D | Optional run-time import by `recon sim eval` from a checkout the user provides (`model.py`, `navigation_utils.py`, `drone_dynamics.py`) and its released checkpoint; not bundled | GPL-3.0; a distributed work that combines it with this repository is subject to GPL-3.0 |
 | playwright-core | Optional headed browser checks (`viewer/tools/package.json`), not needed by the viewer | Apache-2.0 |
 
