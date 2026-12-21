@@ -1,5 +1,6 @@
 import {createTourPanel} from './studio-tour.mjs';
-import {displayRotation,applyMatrix3} from './points-coords.mjs';
+import {displayRotation} from './points-coords.mjs';
+import {cvCamera, repLabels, representations} from './surface-core.mjs';
 
 // The document showing the scene owns all state. The local control service only passes messages.
 const $ = id => document.getElementById(id);
@@ -20,7 +21,11 @@ const safely = fn => (...args) => Promise.resolve().then(()=>fn(...args)).catch(
 let apiTourDepth=0, sessionClosing=false, sourceImage=null;
 const sideName = key => key === 'left' ? 'A' : 'B';
 let notice=null, noticeTimer=0;
-const actionText=(action,args={})=>action==='gesture'?({rotate:'旋转镜头',pan:'平移镜头',zoom:'缩放镜头'}[args.kind]||'移动镜头'):labels[action]||action;
+const actionText=(action,args={})=>{
+  if(action==='display'&&'queryIndex' in args)return `跳至查询机位 #${args.queryIndex}`;
+  if(action==='gesture')return {rotate:'旋转镜头',pan:'平移镜头',zoom:'缩放镜头'}[args.kind]||'移动镜头';
+  return labels[action]||action;
+};
 function signal(actor,what,p){
   const box=$('operator-notice'), now=Date.now();
   const text=`${actor==='ai'?'AI':'你'}正在${what}${p?' · '+sideName(p.id)+' 栏':''}`;
@@ -85,7 +90,7 @@ function newPane(id){
   sides.set(id,p);$('viewports').append(el);return p;
 }
 function unmount(p){if(sourceImage?.side===p.id)void showSource(p,false);p.seq++;p.ready=false;clearTimeout(p.finalTimer);p.iframe?.remove();p.el.remove();sides.delete(p.id);}
-function defaultRep(a){return a.manifest?'gaussian':'points';}
+function defaultRep(a){return representations(a)[0];}
 function stats(p){const s=actual(p), render=s.render||s.renderState||{};return {scene:p.asset?.title,asset:p.asset?.id,representation:p.rep,ready:!!p.ready&&s.ready===true,error:p.error||s.error||null,camera:p.ready?camera(p):null,renderer:s,...(p.rep==='points'?{drawn:render.vertices}:{}),settings:{...p.settings}};}
 function getState(){const entries=[...sides.values()].map(p=>[p.id,stats(p)]);return {schema:'viewer-state/v1',pageId,seq:sequence,lastNotice:notice?{...notice}:null,visible:!document.hidden,focused:document.hasFocus(),sourceImage,layout,active,sync:{camera:cameraSync,filters:filterSync},drawer,clean:document.body.classList.contains('clean'),ready:initialized&&!startupError&&entries.length>0&&entries.every(([,s])=>s.ready),error:startupError,sides:Object.fromEntries(entries),tour:tour?.state()??null};}
 function mutatePort(p,op){p.suppress++;try{return op(port(p));}finally{p.suppress--;}}
@@ -106,7 +111,7 @@ function hook(p){
     if(p.rep==='points'&&s.id&&p.asset.points!==s.id){const a=catalog.assets.find(a=>a.points===s.id);if(a){p.asset=a;chooseRep(p,a,'points');tour?.onSceneChange();}}
     refreshPanel();record('human',String(e.detail?.kind||'interaction'),p,{...e.detail,picked:s.lastPicked??null,mode:s.mode??s.quality,filters:s.filters??null});});
 }
-function chooseRep(p,a,rep){p.pick.value=a.id;options(p.type,[...(a.manifest?[['gaussian','3DGS']]:[]),...(a.points?[['points','点云']]:[])]);p.type.value=rep;p.type.disabled=p.type.options.length<2;}
+function chooseRep(p,a,rep){p.pick.value=a.id;options(p.type,representations(a).map(r=>[r,repLabels[r]]));p.type.value=rep;p.type.disabled=p.type.options.length<2;}
 async function waitForPane(p,gen){
   const until=performance.now()+180000;
   while(performance.now()<until){
@@ -122,21 +127,21 @@ async function waitForPane(p,gen){
 async function select(p,assetId,rep,opts={}){
   const a=catalog.assets.find(a=>a.id===assetId);if(!a)throw Error(`没有登记结果 ${assetId}`);
   rep=rep??(a===p.asset?p.rep:defaultRep(a));
-  if(!['points','gaussian'].includes(rep)||!(rep==='points'?a.points:a.manifest))throw Error('此输入没有所选表示');
+  if(!representations(a).includes(rep))throw Error('此输入没有所选表示');
   const before=p.asset?.id, previous=p.rep, saved=p.ready&&(before===a.id||p.asset?.frame===a.frame&&previous==='points'&&rep==='points')?camera(p):null;
   if(opts.keep!==false&&p.ready&&p.asset===a&&p.rep===rep)return;
   if(sourceImage?.side===p.id)await showSource(p,false);
   if(p.asset&&p.asset.id!==a.id)tour?.manualInteraction();
   const gen=++p.seq;p.ready=false;p.error=null;clearTimeout(p.finalTimer);p.wait.hidden=false;p.wait.classList.remove('bad');p.wait.textContent='正在打开 '+a.title;p.meta.textContent='载入中';
   const reuse=previous==='points'&&rep==='points'&&port(p)&&actual(p).ready;
-  p.asset=a;p.rep=rep;p.settings={density:'full',pointSize:1.5,colorMode:0,quality:opts.quality||'high'};chooseRep(p,a,rep);
+  p.asset=a;p.rep=rep;p.settings=a.surface?{}:{density:'full',pointSize:1.5,colorMode:0,quality:opts.quality||'high'};chooseRep(p,a,rep);
   try{
     if(reuse){await port(p).control({method:a.points,density:'full'});}
     else{
-      const url=new URL(rep==='points'?'/points.html':'/viewer/index.html',location.origin);
-      const q=rep==='points'?{embed:1,method:a.points}:{embed:1,manifest:a.manifest,guided:0,capture:1,quality:opts.quality||'high',fixedResolution:1};
+      const url=new URL(a.surface?'/surface.html':rep==='points'?'/points.html':'/viewer/index.html',location.origin);
+      const q=a.surface?{asset:a.id,representation:rep}:rep==='points'?{embed:1,method:a.points}:{embed:1,manifest:a.manifest,guided:0,capture:1,quality:opts.quality||'high',fixedResolution:1};
       for(const [k,v] of Object.entries(q))url.searchParams.set(k,v);
-      const f=document.createElement('iframe');f.id=p.id+'-frame';f.title=`${sideName(p.id)} · ${a.title} · ${rep==='points'?'点云':'3DGS'}`;f.src=url.href;
+      const f=document.createElement('iframe');f.id=p.id+'-frame';f.title=`${sideName(p.id)} · ${a.title} · ${repLabels[rep]}`;f.src=url.href;
       p.el.querySelector('.holder').replaceChildren(f);p.iframe=f;p.bound=null;
     }
     await waitForPane(p,gen);if(gen!==p.seq)throw Error('选择已替换');hook(p);
@@ -147,11 +152,35 @@ async function select(p,assetId,rep,opts={}){
     await frame();p.ready=true;p.wait.hidden=true;refreshStatus(p);refreshPanel();if(drawer==='tour')await loadCapture(p);if(before&&before!==a.id)tour?.onSceneChange();
   }catch(e){if(gen===p.seq&&sides.get(p.id)===p){p.error=String(e.message||e);p.ready=false;p.wait.textContent=p.error;p.wait.classList.add('bad');p.wait.hidden=false;p.meta.textContent='未就绪';}throw e;}
 }
-function refreshStatus(p){if(!p.ready)return;const s=actual(p);const count=p.rep==='points'?s.points:s.gaussianCount;p.meta.textContent=Number.isFinite(count)?`${count.toLocaleString()} ${p.rep==='points'?'点':'高斯'}`:'就绪';}
+function refreshStatus(p){
+  if(!p.ready)return;
+  const s=actual(p);
+  const [count,unit]={points:[s.points,'点'],gaussian:[s.gaussianCount,'高斯'],plane:[s.patchCount,'片'],mesh:[s.faces,'三角面']}[p.rep];
+  p.meta.textContent=Number.isFinite(count)?`${count.toLocaleString()} ${unit}`:'就绪';
+}
 async function setLayout(next){if(!['single','compare'].includes(next))throw Error('layout 仅接受 single / compare');layout=next;const dual=next==='compare';$('viewports').classList.toggle('dual',dual);$('single').setAttribute('aria-pressed',!dual);$('compare').setAttribute('aria-pressed',dual);$('active-side').options[1].disabled=!dual;for(const el of document.querySelectorAll('.sync'))el.hidden=!dual;
   if(!dual&&sides.has('right')){if(tour?.state().side==='right')tour.pause();unmount(sides.get('right'));setActive('left');tour?.onSceneChange();}
-  if(dual&&!sides.has('right')){const p=newPane('right');const second=catalog.assets[1]||catalog.assets[0];await select(p,second.id,catalog.assets.length===1&&second.points&&second.manifest?'points':defaultRep(second));}refreshPanel();}
-function refreshPanel(){const p=sides.get(active);if(!p)return;const s=actual(p),pts=p.rep==='points';$('points-options').hidden=!pts;$('gs-options').hidden=pts;$('active-side').value=active;
+  if(dual&&!sides.has('right')){
+    const p=newPane('right'),second=catalog.assets[1]||catalog.assets[0];
+    const alternate=catalog.assets.length===1?representations(second).find(r=>r!==sides.get('left').rep):null;
+    await select(p,second.id,alternate??defaultRep(second));
+  }
+  refreshPanel();
+}
+function refreshSurfacePanel(p){
+  const {queries}=p.asset.surface, menu=$('query-view');
+  $('query-field').hidden=!queries.length;
+  if(menu.dataset.asset!==p.asset.id){
+    options(menu,[['','跳至机位…'],...queries.map(({frame},i)=>[i,`#${i} · 帧 ${frame}`])]);
+    menu.dataset.asset=p.asset.id;
+  }
+  $('surface-hint').textContent=queries.length?`${queries.length} 个独立查询机位，不作为采集轨迹。`:'网格未附机位，重置后显示整体。';
+}
+function refreshPanel(){const p=sides.get(active);if(!p)return;const s=actual(p),pts=p.rep==='points';
+  $('points-options').hidden=!pts;$('gs-options').hidden=p.rep!=='gaussian';$('active-side').value=active;
+  $('surface-options').hidden=!p.asset?.surface;$('track').hidden=!!p.asset?.surface;
+  $('sync-filters').disabled=[...sides.values()].some(side=>side.asset?.surface);
+  if(p.asset?.surface){refreshSurfacePanel(p);return;}
   if(pts){$('density').value=s.mode||p.settings.density||'full';$('color').value=s.effectiveColorMode??0;$('color').options[1].disabled=!s.windowLabelsAvailable;$('color').options[2].disabled=!s.provenanceAvailable;$('point-size').value=s.pointSize??p.settings.pointSize??1.5;$('source-hint').textContent=s.provenanceAvailable?'可按窗口、原始帧和时间组选点，点击点可回查原图。':s.windowLabelsAvailable?'有窗口编号，未提供逐帧来源。':'未提供逐点来源；不会推测原始帧。';$('pick').setAttribute('aria-pressed',s.pickMode??p.settings.pickMode??false);$('track').disabled=!s.trajectory?.available;$('track').setAttribute('aria-pressed',s.trajectory?.enabled??false);}
   else{$('quality').value=s.quality||p.settings.quality||'high';$('guide').setAttribute('aria-pressed',!!(s.guided??s.guard));$('flight').setAttribute('aria-pressed',!!s.flight);$('track').disabled=false;$('track').setAttribute('aria-pressed',s.trajectoryEnabled??p.settings.trajectoryEnabled??false);}}
 function setDrawer(name){drawer=name;$('drawer').hidden=!name;$('inspect-panel').hidden=name!=='inspect';$('tour-panel').hidden=name!=='tour';$('drawer-heading').textContent=name==='tour'?'轨迹工作台':'检查面板';$('inspect-toggle').setAttribute('aria-expanded',name==='inspect');$('tour-toggle').setAttribute('aria-expanded',name==='tour');refreshPanel();}
@@ -184,23 +213,27 @@ async function captureOf(asset) {
   const views = [];
   for (const [i,id] of c.frame_ids.entries()) {
     if (!trained.has(id)) continue;
-    const rot = c.rotations_c2w[i], eye = applyMatrix3(R,c.centers[i]);
-    const f = applyMatrix3(R,rot.map(row=>row[2])), up = applyMatrix3(R,rot.map(row=>-row[1]));
-    const cal = cams.get(id), projection = cal?.K && cal.resolution
-      ? {kind:'calibrated',K:cal.K,resolution:cal.resolution} : {kind:'perspective',fovY:58};
-    views.push({eye,up,target:eye.map((v,j)=>v+f[j]),projection});
+    views.push(cvCamera(R,c.centers[i],c.rotations_c2w[i],cams.get(id)));
   }
   manifests.set(asset.id, views);
   return views;
 }
 function setPose(p,pose){required(p.id);mutatePort(p,api=>api.setCamera(pose));propagate(p,pose);}
-function viewDoc(){const st=getState();return {schema:'viewer-view/v1',layout,active,sync:st.sync,sides:Object.fromEntries(Object.entries(st.sides).map(([id,s])=>[id,{asset:s.asset,representation:s.representation,camera:s.camera,settings:{...s.settings,...(s.representation==='points'?{density:s.renderer.mode,filters:s.renderer.filters,colorMode:s.renderer.effectiveColorMode,pointSize:s.renderer.pointSize??s.settings.pointSize}:{quality:s.renderer.quality})}}]))};}
+function viewDoc(){
+  const st=getState();
+  return {schema:'viewer-view/v1',layout,active,sync:st.sync,sides:Object.fromEntries(Object.entries(st.sides).map(([id,s])=>{
+    const settings={...s.settings};
+    if(s.representation==='points')Object.assign(settings,{density:s.renderer.mode,filters:s.renderer.filters,colorMode:s.renderer.effectiveColorMode,pointSize:s.renderer.pointSize??s.settings.pointSize});
+    if(s.representation==='gaussian')settings.quality=s.renderer.quality;
+    return [id,{asset:s.asset,representation:s.representation,camera:s.camera,settings}];
+  }))};
+}
 const save=(blob,name)=>{const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),5000);};
 async function restoreView(doc){if(doc.schema!=='viewer-view/v1'||!doc.sides?.left)throw Error('需要 viewer-view/v1 的视图档案');const old=cameraSync;cameraSync=false;try{await setLayout(doc.layout);for(const [id,v] of Object.entries(doc.sides)){const p=sides.get(id);if(!p)throw Error('视图档案的布局与视口不匹配');await select(p,v.asset,v.representation,{quality:v.settings?.quality,follow:false});if(v.settings&&p.rep==='points')await control(p,Object.fromEntries(Object.entries(v.settings).filter(([k,val])=>val!=null&&['density','pointSize','colorMode','filters','pickMode','trajectoryEnabled'].includes(k))));if(v.camera)setPose(p,v.camera);}setActive(doc.active||'left');}finally{cameraSync=doc.sync?.camera??old;filterSync=doc.sync?.filters??true;setSyncWidgets();}}
 function setSyncWidgets(){$('sync-camera').checked=cameraSync;$('sync-filters').checked=filterSync;}
-async function control(p,opts){required(p.id);p.suppress++;try{await port(p).control(opts);Object.assign(p.settings,opts);if(opts.quality&&p.bound!==p.iframe.contentDocument){await waitForPane(p,p.seq);hook(p);}refreshStatus(p);refreshPanel();}finally{p.suppress--;}}
+async function control(p,opts){required(p.id);p.suppress++;try{await port(p).control(opts);if(!p.asset.surface)Object.assign(p.settings,opts);if(opts.quality&&p.bound!==p.iframe.contentDocument){await waitForPane(p,p.seq);hook(p);}refreshStatus(p);refreshPanel();}finally{p.suppress--;}}
 async function snapshot(){if(!getState().ready)throw Error('需要等所有可见画面加载完成再截图');await frame();await frame();const areas=[...sides.values()];const rect=$('viewports').getBoundingClientRect();const canvas=document.createElement('canvas');const scale=Math.min(2,devicePixelRatio,4096/Math.max(rect.width,rect.height));canvas.width=Math.max(1,Math.round(rect.width*scale));canvas.height=Math.max(1,Math.round(rect.height*scale));const ctx=canvas.getContext('2d');ctx.scale(scale,scale);ctx.fillStyle='#0b151b';ctx.fillRect(0,0,rect.width,rect.height);
-  for(const p of areas){const c=port(p).getCanvas(),cr=c.getBoundingClientRect(),ir=p.iframe.getBoundingClientRect(),pr=p.el.getBoundingClientRect();if(!c.width||!c.height||!cr.width)throw Error('画面像素尚不可用');ctx.drawImage(c,ir.left-rect.left+cr.x,ir.top-rect.top+cr.y,cr.width,cr.height);if(!document.body.classList.contains('clean')){ctx.save();ctx.beginPath();ctx.rect(pr.x-rect.x,pr.y-rect.y,pr.width,p.el.querySelector('header').offsetHeight);ctx.clip();ctx.fillStyle='#14232b';ctx.fillRect(pr.x-rect.x,pr.y-rect.y,pr.width,44);ctx.fillStyle='#a4ead7';ctx.font='15px system-ui';ctx.fillText(`${sideName(p.id)}　${p.asset.title}　·　${p.rep==='points'?'点云':'3DGS'}`,pr.x-rect.x+12,pr.y-rect.y+26);ctx.restore();}}
+  for(const p of areas){const c=port(p).getCanvas(),cr=c.getBoundingClientRect(),ir=p.iframe.getBoundingClientRect(),pr=p.el.getBoundingClientRect();if(!c.width||!c.height||!cr.width)throw Error('画面像素尚不可用');ctx.drawImage(c,ir.left-rect.left+cr.x,ir.top-rect.top+cr.y,cr.width,cr.height);if(!document.body.classList.contains('clean')){ctx.save();ctx.beginPath();ctx.rect(pr.x-rect.x,pr.y-rect.y,pr.width,p.el.querySelector('header').offsetHeight);ctx.clip();ctx.fillStyle='#14232b';ctx.fillRect(pr.x-rect.x,pr.y-rect.y,pr.width,44);ctx.fillStyle='#a4ead7';ctx.font='15px system-ui';ctx.fillText(`${sideName(p.id)}　${p.asset.title}　·　${repLabels[p.rep]}`,pr.x-rect.x+12,pr.y-rect.y+26);ctx.restore();}}
   if(sourceImage){
     const img=$('photo-img'),r=img.getBoundingClientRect(),d=$('photo').getBoundingClientRect();
     ctx.fillStyle='#080c13bb';ctx.fillRect(0,0,rect.width,rect.height);
@@ -228,7 +261,19 @@ async function perform(name,args={},actor='ai'){
     if(args.view)await restoreView(args.view);else setPose(p,args.camera||args.pose);
   }
   else if(name==='filters'){const opts={filters:args.filters??Object.fromEntries(Object.entries(args).filter(([k])=>k!=='side'))};if(p.rep!=='points')throw Error('来源筛选只适用于点云');await control(p,opts);if(filterSync)for(const o of others(p).filter(o=>o.rep==='points'))await control(o,opts);}
-  else if(name==='display'){const {side,...opts}=args;if('sourceImage' in opts){await showSource(p,opts.sourceImage);delete opts.sourceImage;}if('drawer' in opts){if(![null,'tour','inspect'].includes(opts.drawer))throw Error('无效面板');if(opts.drawer==='tour')await Promise.all([...sides.values()].filter(v=>v.ready).map(loadCapture));setDrawer(opts.drawer);delete opts.drawer;}if('clean' in opts){setClean(!!opts.clean);delete opts.clean;}if(Object.keys(opts).length){await control(p,opts);if(opts.reset)propagate(p,camera(p));}}
+  else if(name==='display'){
+    const {side,...opts}=args;
+    if('queryIndex' in opts&&!p.asset.surface)throw Error('查询机位只适用于表面视口');
+    if('sourceImage' in opts){await showSource(p,opts.sourceImage);delete opts.sourceImage;}
+    if('drawer' in opts){if(![null,'tour','inspect'].includes(opts.drawer))throw Error('无效面板');if(opts.drawer==='tour')await Promise.all([...sides.values()].filter(v=>v.ready).map(loadCapture));setDrawer(opts.drawer);delete opts.drawer;}
+    if('clean' in opts){setClean(!!opts.clean);delete opts.clean;}
+    if(Object.keys(opts).length){
+      const move=opts.reset||'queryIndex' in opts;
+      if(move)tour?.pause();
+      await control(p,opts);
+      if(move)propagate(p,camera(p));
+    }
+  }
   else if(name.startsWith('tour-')){required(p.id);await loadCapture(p);apiTourDepth++;try{result=await tour.action(name,args);if(result?.ok===false)throw Error(result.error?.message||String(result.error));}finally{apiTourDepth--;}}
   else if(name==='snapshot'){result=await snapshot();}
   else throw Error(`不支持的动作：${name}`);
@@ -243,6 +288,10 @@ function bindUI(){
   apply('tour-toggle',()=>run('display',{drawer:drawer==='tour'?null:'tour'}));
   apply('drawer-close',()=>run('display',{drawer:null}));
   $('active-side').onchange=safely(()=>manual(sides.get($('active-side').value)));
+  $('query-view').onchange=safely(e=>{
+    const value=e.target.value;e.target.value='';
+    if(value!=='')return run('display',{queryIndex:Number(value)});
+  });
   apply('clean',()=>run('display',{clean:true}));apply('restore',closeClean);
   window.addEventListener('keydown',e=>{if(e.key==='Escape')closeClean();});
   for(const [id,key,parse] of [['density','density',String],['color','colorMode',Number],['point-size','pointSize',Number],['quality','quality',String]])$(id).onchange=safely(()=>run('display',{[key]:parse($(id).value)}));

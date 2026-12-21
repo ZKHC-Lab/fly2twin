@@ -7,7 +7,6 @@ voxel keys, trajectory, exact paired support), cloud_lidar31.py (prepare and
 Those scripts are not part of this repository and are never imported at runtime.
 """
 
-import json
 import struct
 import time
 from pathlib import Path
@@ -16,6 +15,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation, Slerp
 
+from recon.evaluation._lidar_outputs import check_outputs, new_output, write_json
 from recon.io.common import digest as _digest
 
 __all__ = ["build_reference", "distances"]
@@ -154,19 +154,19 @@ def build_reference(bag, out_npz, *, lidar_topic='/livox/lidar', odometry_topic=
 
     None retains the historical Ry(+25°)*(p+[-.011,-.02329,.04412]).
     Custom extrinsics are rigid 4x4 matrices, not the inverse body→LiDAR.
-    Only the final compressed NPZ and same-stem JSON are written.
+    The compressed NPZ and same-stem JSON must both be new files.
     """
+    bag, out_npz = Path(bag), Path(out_npz)
+    if out_npz.suffix != '.npz':
+        raise ValueError('Reference output must end in .npz')
+    out_json = out_npz.with_suffix('.json')
+    check_outputs(out_npz, out_json)
     try:
         from rosbags.rosbag1 import Reader
         from numba import njit
     except ImportError as exc:
         raise ImportError("LiDAR reference generation requires: pip install -e '.[lidar]'") from exc
     start = time.perf_counter()
-    bag, out_npz = Path(bag), Path(out_npz)
-    if out_npz.suffix != '.npz':
-        raise ValueError('Reference output must end in .npz')
-    if bag.resolve() in (out_npz.resolve(), out_npz.with_suffix('.json').resolve()):
-        raise ValueError('Output must not overwrite the input bag')
     rotation = Rotation.from_euler('y', 25, degrees=True)
     matrix = rotation.as_matrix()
     offset = np.array([-0.011, -0.02329, 0.04412])
@@ -268,14 +268,14 @@ def build_reference(bag, out_npz, *, lidar_topic='/livox/lidar', odometry_topic=
     support = njit(_static_support)
     starts, good, wa, wb = support(k, s, mid, origins, order)
     ix = order[starts[good]]
-    out_npz.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(
-        out_npz,
-        points=p[ix],
-        voxel_key=k[ix],
-        witness_scan_a=wa[good].astype(np.int32),
-        witness_scan_b=wb[good].astype(np.int32),
-    )
+    with new_output(out_npz) as stream:
+        np.savez_compressed(
+            stream,
+            points=p[ix],
+            voxel_key=k[ix],
+            witness_scan_a=wa[good].astype(np.int32),
+            witness_scan_b=wb[good].astype(np.int32),
+        )
     report = dict(
         clean_points=len(ix),
         scans=scans,
@@ -302,7 +302,7 @@ def build_reference(bag, out_npz, *, lidar_topic='/livox/lidar', odometry_topic=
         ),
         seconds=time.perf_counter() - start,
     )
-    out_npz.with_suffix('.json').write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')
+    write_json(out_json, report)
     return report
 
 
@@ -331,17 +331,32 @@ def _quant(a):
     )
 
 
+def _nearest_batches(points, target):
+    tree = cKDTree(target)
+    for i in range(0, len(points), 100000):
+        yield tree.query(points[i : i + 100000], workers=4)[0].astype(np.float32)
+
+
 def distances(cloud_points, reference):
-    """All fused points → nearest reference; identity, no fit, metres.
+    """All fused points ↔ all reference points; identity, no fit, metres.
 
     Arrays or NPZ/PLY paths accepted. Distances round to float32 BEFORE pooled
     quantiles, exactly as the original evaluation. Thresholds are strict <; world-z bins are [lo,hi).
     """
     p, ref = _load_points(cloud_points), _load_points(reference)
-    tree = cKDTree(ref)
-    d = np.concatenate([tree.query(p[i : i + 100000], workers=4)[0] for i in range(0, len(p), 100000)]).astype(
-        np.float32
-    )
+    d = np.concatenate(list(_nearest_batches(p, ref)))
+    thresholds = (0.05, 0.10, 0.20)
+    precision = {str(t): float(np.mean(d < t)) for t in thresholds}
+    # The reverse pass uses a second tree only after the first is released. No all-reference distance array.
+    counts = dict.fromkeys(thresholds, 0)
+    for batch in _nearest_batches(ref, p):
+        for t in thresholds:
+            counts[t] += int(np.count_nonzero(batch < t))
+    completeness = {str(t): n / len(ref) for t, n in counts.items()}
+    scores = {}
+    for key, a in precision.items():
+        b = completeness[key]
+        scores[key] = 2 * a * b / (a + b) if a + b else 0.0
     layers = []
     for label, lo, hi in [('<1', -np.inf, 1), ('1–2', 1, 2), ('2–3', 2, 3), ('3–4', 3, 4), ('>=4', 4, np.inf)]:
         layers.append(dict(world_z_m=label, **_quant(d[(p[:, 2] >= lo) & (p[:, 2] < hi)])))
@@ -349,6 +364,9 @@ def distances(cloud_points, reference):
         **_quant(d),
         height_layers=layers,
         reference_points=len(ref),
-        within_distance_fraction={str(t): float(np.mean(d < t)) for t in [0.05, 0.10, 0.20]},
+        within_distance_fraction=precision,
+        completeness=completeness,
+        f_score=scores,
+        completeness_scope='All supplied reference points, not just camera-visible surfaces; no alignment.',
         protocol='clean global 5 cm 首点地图；所有融合点找最近的参照点，恒等变换，不配准；全部点汇总后取 P50/P90；不是点到平面距离。',
     )

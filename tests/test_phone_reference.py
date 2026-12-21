@@ -146,7 +146,7 @@ def test_phone_video_through_fusion(tmp_path, monkeypatch):
 
     video = phone_scene.write_video(tmp_path)
     cache = phone_scene.write_depth_cache(tmp_path / 'depth')
-    monkeypatch.setattr(backends, 'infer_windows', lambda manifest, settings, folder: phone_scene.write_depth_cache(folder))
+    monkeypatch.setattr(backends, 'infer_windows', lambda manifest, settings, folder, *, require_overlap: phone_scene.write_depth_cache(folder))
     root = run(phone_scene.config(tmp_path, video, cache), through='fuse')
     report = json.loads((root / 'pose/report.json').read_text())
     assert report['registered'] == phone_scene.FRAMES and report['units'] == 'meters' and report['provider'] == 'vggt'

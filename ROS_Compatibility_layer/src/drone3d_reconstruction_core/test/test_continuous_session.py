@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from snapshot_v4 import write_v4_snapshot  # noqa: E402
 from drone3d_reconstruction_core.capture import CaptureConfig
 from drone3d_reconstruction_core.action_types import (
+    ACTION_CANCELLED,
     ACTION_FAILED,
     ACTION_SUCCEEDED,
     CameraRole,
@@ -1732,6 +1733,72 @@ class ContinuousSessionTest(unittest.TestCase):
         events = [json.loads(line)["event"] for line in
                   (Path(self.config.journal_root) / (final.session_id + ".jsonl")).read_text().splitlines()]
         self.assertLess(events.index("session_drain_start"), events.index("session_stop"))
+
+    def check_stop_tail(self, *, drain, feedback_frames):
+        from drone3d_onboard.export import missing_windows
+
+        class PartialCapture(BlockingCaptureClient):
+            def send_goal(self, scene_id, sample_fps, max_frames, max_duration_sec, feedback_cb, **kwargs):
+                if feedback_frames:
+                    feedback_cb(SimpleNamespace(stage="capturing", frame_count=feedback_frames))
+                super().send_goal(scene_id, sample_fps, max_frames, max_duration_sec, feedback_cb, **kwargs)
+
+            def outcome(self):
+                # The real cancelled Action has no sealed snapshot; the result count is zero.
+                return CaptureActionOutcome(
+                    action_state=ACTION_CANCELLED, error_code=1, message="capture cancelled",
+                    scene_id="", camera_name="", image_topic="", snapshot_uri="",
+                    manifest_uri="", manifest_sha256="", frame_count=0,
+                )
+
+        def factory(role):
+            if not self.capture_clients:
+                return self._capture_factory(role)
+            client = PartialCapture(role, self.front_root)
+            self.capture_clients.append(client)
+            return client
+
+        backend = FakeBackend(block_first=drain)
+        service = self.make_session(backend=backend, capture_factory=factory,
+                                    config=replace(self.config, initial_window_frames=8, reconstruct_frame_group_size=8))
+        service.select_source("front")
+        service.start_session("")
+        self.wait_until(lambda: len(self.capture_clients) == 2 and self.capture_clients[1].goal_sent.is_set())
+        self.assertEqual(self.capture_clients[1].max_frames, 3)  # 5 shared frames aren't new
+        self.wait_until(lambda: backend.submitted if drain else service.get_status().succeeded_windows == 1)
+        self.assertEqual(service.stop_all()[0], 0)
+        if drain:
+            self.assertEqual(service.get_status().state, SESSION_DRAINING)
+            backend.jobs[backend.submitted[0]]["state"] = JOB_SUCCEEDED
+            backend.release_first.set()
+        self.wait_until(lambda: service.get_status().state == SESSION_STOPPED)
+        status = service.get_status()
+        self.assertEqual((status.succeeded_windows, status.failed_windows), (1, 0))
+        events = self.journal_events()
+        delivered = [e["window_index"] for e in events if e["event"] == "window_succeeded"]
+        self.assertEqual(delivered, [0])
+        missing, _ = missing_windows(delivered, self.journal / (status.session_id + ".jsonl"))
+        cancelled = [e for e in events if e["event"] == "window_capture_cancelled"]
+        if not feedback_frames:
+            self.assertEqual(cancelled, [])
+            self.assertEqual(missing, [])
+            return
+        self.assertEqual(len(cancelled), 1)
+        event = cancelled[0]
+        self.assertEqual(event["window_index"], 1)
+        self.assertEqual(event["capture_feedback_frames"], feedback_frames)
+        self.assertIn("stop", event["reason"].lower())
+        self.assertEqual(missing, [dict(window_index=1, reason=event["reason"],
+                                       capture_feedback_frames=feedback_frames)])
+
+    def test_stop_exports_partial_tail_after_drain(self):
+        self.check_stop_tail(drain=True, feedback_frames=2)
+
+    def test_stop_exports_partial_tail_even_without_queue(self):
+        self.check_stop_tail(drain=False, feedback_frames=2)
+
+    def test_stop_does_not_report_an_empty_capture_goal_as_missing(self):
+        self.check_stop_tail(drain=False, feedback_frames=0)
 
     def test_drain_waits_for_g4_to_publish_every_window_before_stopping(self):
         service = self.make_session(backend=FakeBackend())

@@ -44,6 +44,39 @@ def test_short_tail_expands_context():
     assert plan_windows([3, 8]) == [dict(id='K000', idx=[3, 8], new=[3, 8])]
 
 
+@pytest.mark.parametrize('options', [dict(first=0), dict(new=0), dict(new=-1), dict(new=True), dict(overlap=-1)])
+def test_bad_window_counts_rejected_even_for_one_window(options):
+    # A short input keeps the test bounded even if a zero stride slips through again.
+    with pytest.raises(ValueError, match='depth.'):
+        plan_windows(range(2), **options)
+
+
+def test_vggt_requires_actual_shared_frames_before_loading_model(tmp_path, monkeypatch):
+    from recon.poses.vggt import reconstruct
+
+    class LoadingModel(Exception):
+        pass
+
+    def load_model(*args, **kwargs):
+        raise LoadingModel
+
+    monkeypatch.setitem(sys.modules, 'cv2', SimpleNamespace(setNumThreads=lambda n: None))
+    monkeypatch.setitem(sys.modules, 'pycolmap', SimpleNamespace())
+    monkeypatch.setitem(sys.modules, 'reconstruct_omega', SimpleNamespace(load_model=load_model))
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    settings = dict(weights='weights.pt', first_window=4, new_frames=3, overlap=0)
+    for n, error in [(4, LoadingModel), (6, LoadingModel), (7, ValueError)]:
+        # With six frames, the short tail automatically borrows one frame from its neighbour.
+        manifest = dict(resolution=[4, 2], frames=[dict(frame_id=i, path=str(i)) for i in range(n)])
+        out = tmp_path / str(n)
+        out.mkdir()
+        with pytest.raises(error, match='depth.overlap' if error is ValueError else None):
+            reconstruct(dict(frame_ids=np.arange(n)), manifest, out, {}, settings)
+    # Depth alone does not need a chain.
+    with pytest.raises(LoadingModel):
+        infer_windows(manifest, settings, tmp_path)
+
+
 @pytest.mark.parametrize('custom_source', [False, True])
 def test_shared_inference_contract(tmp_path, monkeypatch, custom_source):
     calls = []

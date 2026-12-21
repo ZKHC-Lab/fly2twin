@@ -57,7 +57,8 @@ def load(package):
                 raise ValueError('Landing BA cameras do not match package frames')
             c2w = z['c2w']
         failed = sorted(k for k, ok in (ba.get('quality_checks') or {}).items() if not ok)
-        source = 'landing global BA' + (' (quality checks failed: %s)' % ', '.join(failed) if failed else '')
+        blocks = str(ba.get('sparse_model', '')).endswith('/chunks')  # the onboard BA ran in blocks (recon/poses/chunks.py)
+        source = ('landing BA in blocks' if blocks else 'landing global BA') + (' (quality checks failed: %s)' % ', '.join(failed) if failed else '')
     if not np.allclose(K, K[0]):
         raise ValueError('Delivery frames do not share one camera')
     width, height = meta['resolution']

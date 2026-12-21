@@ -1,4 +1,5 @@
 """Read retained formal frame_pose sessions into the common fusion contract."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -130,7 +131,7 @@ def _voxel_sums(xyz, rgb):
 class SessionFusion:
     """Live-session cloud that recomputes only the frames whose inputs changed.
 
-    A frame's points depend only on its own and its (at most six) neighbours' depth,
+    A frame's points depend only on its own and its neighbours' depth,
     window scale, pose and intrinsics, so a frame is reused while those are unchanged.
     Window scales are re-solved globally with every new window and drift slightly
     (2026-10-29 office_gs_04: most windows move < 0.1 % per revision, a few > 0.5 %),
@@ -192,8 +193,10 @@ class SessionFusion:
         win = self._windows.get(key)
         if win is not None:
             return win
-        folder = self.cache / 'windows' / ('%06d-%s-%s' % (record['window_index'], digest[:16],
-                                                            '-'.join(map(str, owned))[:64]))
+        # Rows are packed in owned order. A late pose change can leave a long common
+        # prefix yet change which frame a packed row refers to. Hash the whole key.
+        identity = hashlib.sha256(json.dumps(key, separators=(',', ':')).encode('utf-8')).hexdigest()
+        folder = self.cache / 'windows' / ('%06d-%s' % (record['window_index'], identity))
         if not (folder / 'meta.json').exists():
             meta, snapshot = _validated_window(record)
             d, c = _prediction(meta)

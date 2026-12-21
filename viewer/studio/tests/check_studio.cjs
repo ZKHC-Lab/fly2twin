@@ -243,11 +243,12 @@ async function waitForFile(file, child, timeoutMs, logs) {
   );
 }
 
-async function startService(inputs, tempDir, timeoutMs) {
+async function startService(inputs, tempDir, timeoutMs, layout = 'single') {
+  assert.ok(['single', 'compare'].includes(layout));
   const readyPath = path.join(tempDir, 'ready.json');
   const child = spawn(
     PYTHON,
-    ['-m', 'viewer', 'open', ...inputs, '--no-browser', '--single', '--ready-file', readyPath],
+    ['-m', 'viewer', 'open', ...inputs, '--no-browser', `--${layout}`, '--ready-file', readyPath],
     {
       cwd: ROOT,
       env: {...process.env, PYTHONPATH: ROOT},
@@ -265,7 +266,7 @@ async function startService(inputs, tempDir, timeoutMs) {
       ? ready.session
       : path.resolve(path.dirname(readyPath), ready.session);
     const details = JSON.parse(fs.readFileSync(session, 'utf8'));
-    return {child, ready, readyPath, session, details, logs, stop: () => stopService(child)};
+    return {child, ready, readyPath, session, details, logs, stop: () => stopService({child})};
   } catch (error) {
     // The service may have bound a port before the ready file became usable.
     await stopService({child});
@@ -323,7 +324,8 @@ async function ctl(service, action, args = {}, opts = {}) {
   const timeout = opts.timeout || 110;
   const argv = [
     '-m', 'viewer', 'ctl', '--session', service.session, action,
-    '--args', JSON.stringify(args || {}), '--timeout', String(timeout),
+    ...(opts.argsFile ? ['--args-file', opts.argsFile] : ['--args', JSON.stringify(args || {})]),
+    '--timeout', String(timeout),
   ];
   if (opts.out) argv.push('--out', opts.out);
   let result;
@@ -1161,7 +1163,8 @@ async function main() {
   }
 }
 
-main().catch((error) => {
+module.exports = {startService, ctl, cameraDelta, assertPng, edgePath, PRIME_ENV, chromium};
+if (require.main === module) main().catch((error) => {
   console.error(error && error.stack ? error.stack : error);
   process.exitCode = 1;
 });

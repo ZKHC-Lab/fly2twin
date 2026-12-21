@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""工作台目录与只读 HTTP 服务：点云、导出场景和旧配置共用一个入口。
+"""工作台目录与只读 HTTP 服务：点云、导出场景、表面和旧配置共用一个入口。
 
 本模块只使用 Python 标准库。它复用 serve.py 的点云校验、来源/轨迹路由和
 make_handler，以及导出目录的 scene.json 合约；不写输入文件，不重新排列点。
@@ -22,10 +22,11 @@ from types import SimpleNamespace
 from urllib.parse import unquote, urlsplit
 
 try:  # 作为包导入时用相对导入；直接运行时退回同目录导入
-    from . import serve
+    from . import serve, surface_asset
     from .provenance_store import ProvenanceStore, fingerprint
 except ImportError:
     import serve
+    import surface_asset
     from provenance_store import ProvenanceStore, fingerprint
 
 
@@ -37,6 +38,7 @@ MANIFEST_SCHEMA = "studio-catalog/v1"
 
 # 工作台自己的静态文件；只按文件名登记，不做目录遍历。
 STUDIO_FILES = {"studio.html", "studio.mjs", "studio.css", "studio-ui.mjs",
+                "surface.html", "surface.mjs", "surface-core.mjs", "surface-render.mjs",
                 "tour-core.mjs", "studio-tour.mjs", "studio-tour.css"}
 # 旧点云视口的模块仍从根路径取；/points.html 用旧 index.html，旧入口继续可用。
 LEGACY_FILES = {"index.html", "compare.html", "compare.js", "ply-core.mjs", "ply-worker.js",
@@ -526,13 +528,6 @@ def _scene_frame(document):
     return None
 
 
-def _looks_like_gaussians(path):
-    try:
-        return "f_dc_0" in serve.inspect_ply_header(path)["names"]
-    except (OSError, ValueError):
-        return False
-
-
 def _find_scene_for(path):
     scene = path.parent / "scene.json"
     if not scene.is_file():
@@ -569,7 +564,7 @@ def build_catalog(inputs, *, config=None, labels=None, preview_points=2_000_000,
                   no_provenance=False, web_root=None, viewer_root=None):
     """从混合输入构建工作台目录。
 
-    inputs 可含：RGB PLY、含 scene.json 的导出目录、scene.json 文件、旧 JSON 配置。
+    inputs 可含：RGB 或三角网格 PLY、表面包目录、导出目录、scene.json、旧 JSON 配置。
     config 可另给旧 --config 路径或已解析对象。返回 (catalog, resources)。
     """
     _positive(preview_points, "preview_points")
@@ -588,6 +583,7 @@ def build_catalog(inputs, *, config=None, labels=None, preview_points=2_000_000,
         raise ValueError("labels 的数量需要与 inputs 一致")
 
     legacy_plys, legacy_labels, export_dirs = [], [], []
+    surface_inputs = []
     configs = []
     if config is not None:
         configs.append(config)
@@ -597,8 +593,13 @@ def build_catalog(inputs, *, config=None, labels=None, preview_points=2_000_000,
         if not path.exists():
             raise ValueError(f"输入不存在：{path}")
         if path.is_dir():
-            if not (path / "scene.json").is_file():
-                raise ValueError(f"目录缺少 scene.json：{path}")
+            is_export = (path / "scene.json").is_file()
+            # 表面包中的其他文件（包括 scene.json）不参与资源登记。
+            if (path / "manifest.json").is_file() and (not is_export or (path / "patches.npy").exists()):
+                surface_inputs.append((index, path, None))
+                continue
+            if not is_export:
+                raise ValueError(f"目录缺少 scene.json 或表面包 manifest.json：{path}")
             if path not in seen_exports:
                 seen_exports.add(path)
                 export_dirs.append(path)
@@ -615,7 +616,18 @@ def build_catalog(inputs, *, config=None, labels=None, preview_points=2_000_000,
             else:
                 raise ValueError(f"无法识别的 JSON 输入：{path}")
         elif suffix == ".ply":
-            if _looks_like_gaussians(path):
+            if not path.is_file():
+                raise ValueError(f"需要普通 PLY 文件：{path}")
+            try:
+                names = serve.inspect_ply_header(path)["names"]
+            except ValueError:
+                # 旧入口只允许 vertex；有面时单独核验，不能把网格当成顶点云。
+                mesh = surface_asset.inspect_mesh(path)
+                if mesh is None:
+                    raise
+                surface_inputs.append((index, path, mesh))
+                continue
+            if "f_dc_0" in names:
                 scene = _find_scene_for(path)
                 if scene is None:
                     raise ValueError(
@@ -796,13 +808,27 @@ def build_catalog(inputs, *, config=None, labels=None, preview_points=2_000_000,
         scenes[asset["id"]] = record
         assets.append(asset)
 
+    surfaces = {}
+    for index, path, mesh in surface_inputs:
+        name = path.stem if mesh else path.name
+        asset_id = _unique_avoid(_slug(name, "surface"), used_assets, used_methods)
+        surface, registered = surface_asset.load(path, asset_id, mesh)
+        surfaces.update(registered)
+        title = labels[index] if labels and mesh else None
+        asset = {"id": asset_id, "title": str(_sanitize_public(title or name)),
+                 "frame": asset_id, "units": "unknown" if mesh else "m",
+                 "world_up": _up_from_axis("z"), "surface": surface}
+        assets.insert(index if not config_doc else len(assets), asset)
+
     if not methods and not assets:
-        raise ValueError("至少需要一个点云或导出场景")
+        raise ValueError("至少需要一个点云、导出场景、表面包或网格")
     method_ids = {method["id"] for method in methods}
     asset_ids = {asset["id"] for asset in assets}
     chosen = default
     if chosen is None and config_doc is not None:
         chosen = config_doc.get("default")
+    if chosen is None and "surface" in assets[0]:
+        chosen = assets[0]["id"]
     if chosen is None and legacy_catalog is not None:
         chosen = legacy_catalog.get("default")
     if chosen is None:
@@ -813,12 +839,12 @@ def build_catalog(inputs, *, config=None, labels=None, preview_points=2_000_000,
     title = "飞境空间查看"
     if config_doc is not None:
         title = str(config_doc.get("title", title))
-    if len(export_dirs) == 1 and not legacy_catalog and config_doc is None:
+    if len(export_dirs) == 1 and not legacy_catalog and config_doc is None and not surfaces:
         hidden = json.loads((export_dirs[0] / "scene.json").read_text(encoding="utf-8"))
         title = str(hidden.get("name") or hidden.get("id") or title)
     catalog = {"schema": MANIFEST_SCHEMA, "title": str(_sanitize_public(title)), "default": chosen,
                "cache_mib": cache_mib, "methods": methods, "assets": assets}
-    resources = {"files": files, "scenes": scenes,
+    resources = {"files": files, "scenes": scenes, "surfaces": surfaces,
                  "web_root": Path(web_root).resolve() if web_root else WEB_ROOT,
                  "viewer_root": Path(viewer_root).resolve() if viewer_root else VIEWER_ROOT,
                  "catalog": catalog}
@@ -833,6 +859,7 @@ def make_studio_handler(catalog, resources):
     """创建绑定目录与资源的请求处理器类；旧 /cloud/* 路由交给 make_handler。"""
     files = resources.get("files", {})
     scenes = resources.get("scenes", {})
+    surfaces = resources.get("surfaces", {})
     web_root = Path(resources.get("web_root", WEB_ROOT))
     viewer_root = Path(resources.get("viewer_root", VIEWER_ROOT))
     Base = serve.make_handler(catalog, files)
@@ -866,6 +893,11 @@ def make_studio_handler(catalog, resources):
                 return self.send_viewer(unquote(route[len("/viewer/"):]), head)
             if route.startswith("/scene/"):
                 return self.send_scene(route, head)
+            if route.startswith("/surface/"):
+                if route not in surfaces:
+                    return self.missing()
+                path, expected = surfaces[route]
+                return self.send_path(path, head, expected)
             return False
 
         def missing(self):
@@ -916,11 +948,16 @@ def make_studio_handler(catalog, resources):
                 return self.missing()
             return self.send_path(record["files"][rel], head)
 
-        def send_path(self, path, head):
+        def send_path(self, path, head, expected=None):
             try:
-                size = path.stat().st_size
+                if expected and (path.is_symlink() or not path.is_file()):
+                    return self.missing()
                 with path.open("rb") as src:
-                    self.headers_for(size, _mime(path))
+                    actual = os.fstat(src.fileno())
+                    if expected and not surface_asset.unchanged(actual, expected):
+                        self.send_error(409, "Surface changed; restart viewer")
+                        return True
+                    self.headers_for(actual.st_size, _mime(path))
                     if not head:
                         shutil.copyfileobj(src, self.wfile, length=1024 * 1024)
             except (OSError, BrokenPipeError, ConnectionResetError):

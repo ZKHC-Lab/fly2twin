@@ -110,8 +110,8 @@ def validate_args(action, args, default_limit=MAX_ARGS_BYTES):
             raise ControlError("select 的 side 只能是 left 或 right")
         if asset is not None and not (isinstance(asset, str) and 0 < len(asset) <= 128):
             raise ControlError("select 的 asset 需要非空字符串 id")
-        if representation is not None and representation not in ("points", "gaussian"):
-            raise ControlError("select 的 representation 只能是 points 或 gaussian")
+        if representation is not None and representation not in ("points", "gaussian", "plane", "mesh"):
+            raise ControlError("select 的 representation 只能是 points、gaussian、plane 或 mesh")
     elif action == "events":
         since = args.get("since", 0)
         if not isinstance(since, int) or isinstance(since, bool) or since < 0:

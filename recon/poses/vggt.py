@@ -598,7 +598,7 @@ def reconstruct(data, manifest, out, settings, depth_settings):
     windows = out / 'windows'
     windows.mkdir()
     seconds, start = {}, time.perf_counter()
-    infer_windows(manifest, depth_settings, windows)
+    infer_windows(manifest, depth_settings, windows, require_overlap=True)
     import torch
 
     torch.cuda.empty_cache()

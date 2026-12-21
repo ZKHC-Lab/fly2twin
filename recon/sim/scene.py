@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exported scene -> closed flight volume -> start/goal pairs.
 
-prepare(): reads cloud.ply of a recon export (metres, Z up), levels the floor to z = 0 and closes the
+prepare(): reads cloud.ply of a metric recon export, aligns world_up to +Z, levels the floor to z = 0 and closes the
 ceiling with a flat 2 cm sample grid over the floor footprint, skipping 10 cm cells where the capture
 already has points at or above ceiling_z - 0.25 m. Real points come first in the output; the synthetic
 ceiling follows (observed_count separates them).
@@ -19,7 +19,9 @@ from pathlib import Path
 import numpy as np
 from scipy import ndimage
 from scipy.spatial import cKDTree
+from scipy.spatial.transform import Rotation
 
+from ..io.export import unit_world_up
 from ..io.ply import read_ply
 
 FLOOR_BAND = 0.18  # |z| below this after levelling counts as floor
@@ -29,17 +31,31 @@ REAL_CEILING_BELOW = 0.25  # real points this far below ceiling_z suppress synth
 REAL_CEILING_CELL = 0.1
 
 
-def load_cloud(export):
+def _load_export(export):
     export = Path(export)
     meta = json.loads((export / 'scene.json').read_text())
     if meta.get('units', 'meters') != 'meters':
         raise ValueError('Scene units must be meters')
+    fit = meta.get('scale_assumption', {})
+    coordinates = meta.get('coordinates', {})
+    if not all(isinstance(obj, dict) for obj in (fit, coordinates)):
+        raise ValueError('Scene scale_assumption and coordinates must be JSON objects when present')
+    if meta.get('up_uncertain') or fit.get('up_uncertain') or coordinates.get('up_uncertain'):
+        raise ValueError('Scene has up_uncertain: simulation needs a reliable world_up direction')
+    if 'scale_assumption' in meta and fit.get('measured') is not True:
+        raise ValueError('Scene scale_assumption is not a measured scale; simulation needs metric calibration')
+    up = unit_world_up(meta.get('world_up', coordinates.get('world_up', [0, 0, 1])))
     v = read_ply(export / meta.get('cloud', 'cloud.ply'))
     points = np.column_stack([v['x'], v['y'], v['z']]).astype(np.float32)
     colors = np.column_stack([v['red'], v['green'], v['blue']]).astype(np.uint8)
     if len(points) < 1000 or not np.isfinite(points).all():
         raise ValueError('Invalid scene point cloud')
-    return points, colors
+    return points, colors, up
+
+
+def load_cloud(export):
+    """Read points and colors in the original export frame."""
+    return _load_export(export)[:2]
 
 
 def level_floor(points, seed=20261020):
@@ -116,8 +132,16 @@ def ceiling_samples(observed, ceiling_z):
 
 def prepare(export, ceiling_z=None, seed=20261020):
     """Return the scene dict saved by `recon sim prepare` (points in the levelled frame)."""
-    points, colors = load_cloud(export)
-    transform, info = level_floor(points, seed)
+    points, colors, up = _load_export(export)
+    if np.array_equal(up, [0, 0, 1]):
+        transform, info = level_floor(points, seed)
+    else:
+        # A proper rotation even for -Z; a reflection would reverse camera handedness.
+        upright = np.eye(4)
+        upright[:3, :3] = Rotation.align_vectors([[0, 0, 1]], [up])[0].as_matrix()
+        level, info = level_floor(points @ upright[:3, :3].T, seed)
+        transform = level @ upright
+    info['world_up'] = up.tolist()
     observed = (points @ transform[:3, :3].T + transform[:3, 3]).astype(np.float32)
     if ceiling_z is None:  # top of the reconstruction, rounded down to 5 cm
         ceiling_z = float(np.floor(np.percentile(observed[:, 2], 99.9) / 0.05) * 0.05)

@@ -451,6 +451,63 @@ class KeyframeCaptureTest(CaptureTestBase):
         self.assertIsNone(session.error)
         self.assertEqual(self.written(session), [10.0, 12.0, 14.0])
 
+    def front_session(self, clock):
+        config = self.make_config(
+            odometry_association="interpolate", pose_time_offset_ms=40.0,
+            keyframe_min_translation_m=0.15, keyframe_min_rotation_deg=8.0,
+            keyframe_max_interval_sec=2.0, max_sample_interval_overshoot_ms=1500.0,
+        )
+        goal = validate_capture_goal(self.make_goal(sample_fps=5.0), config)
+        return self.make_session(config=config, goal=goal, monotonic=lambda: clock[0])
+
+    def test_pause_gap_is_not_a_keyframe_gap_even_with_delayed_odometry(self):
+        clock = [0.0]
+        session = self.front_session(clock)
+        for t in (10, 14, 18):
+            if t == 14:
+                session.pause()
+                clock[0] += 4.0
+                session.resume()
+            session.on_odometry(self.odometry_message(t))
+            session.on_image(self.image_message(t))
+            self.assertNotIn(t, self.written(session))  # still waiting for RGB + 40 ms
+            session.on_odometry(self.odometry_message(t, 200_000_000))
+            if t == 14:
+                self.assertIsNone(session.error)
+                self.assertEqual(self.written(session), [10, 14])
+        self.assertIsInstance(session.error, CaptureStreamError)
+        self.assertIn("4000.0 ms > 3500.0 ms", str(session.error))
+
+    def test_pending_pre_pause_frame_cannot_consume_the_resume_boundary(self):
+        clock = [0.0]
+        session = self.front_session(clock)
+        session.on_odometry(self.odometry_message(10))
+        session.on_image(self.image_message(10))
+        session.pause()
+        clock[0] += 4.0
+        session.resume()
+        session.on_odometry(self.odometry_message(14))  # pre-pause RGB times out
+        session.on_image(self.image_message(14))
+        session.on_odometry(self.odometry_message(14, 200_000_000))
+        self.assertIsNone(session.error)
+        self.assertEqual(self.written(session), [10, 14])
+        self.assertEqual([f.pose_valid for f in session.writer._frames], [False, True])
+
+    def test_resume_preserves_motion_filter_and_checks_later_discontinuity(self):
+        clock = [0.0]
+        session = self.front_session(clock)
+        for t in (10, 11, 15):
+            if t == 11:
+                session.pause()
+                clock[0] += 1.0
+                session.resume()
+            session.on_odometry(self.odometry_message(t))
+            session.on_image(self.image_message(t))
+            session.on_odometry(self.odometry_message(t, 200_000_000))
+        self.assertEqual(session.keyframe_skipped, 1)
+        self.assertIsInstance(session.error, CaptureStreamError)
+        self.assertIn("selected image interval", str(session.error))
+
     def test_gated_frames_are_never_png_encoded(self):
         from drone3d_reconstruction_core.capture import ImageCodec
         with mock.patch.object(ImageCodec, "encode_png", autospec=True,
@@ -704,6 +761,57 @@ class CaptureSessionAndWriterTest(CaptureTestBase):
         self.assertFalse(session.source_stale)
         self.assertEqual(transitions, [])
         session.transaction.cleanup()
+
+    def test_resume_ignores_only_the_cross_pause_source_gap(self):
+        clock = [0.0]
+        session = self.make_session(monotonic=lambda: clock[0])
+        session.on_image(self.image_message(10))
+        session.pause()
+        session.on_image(self.image_message(25))
+        clock[0] += 31.0
+        session.resume()
+        for stamp in (0, 10, 41):
+            session.on_image(self.image_message(stamp))
+        self.assertIsNone(session.error)
+        self.assertEqual(session.writer.frame_count, 2)
+        self.assertEqual(session.sampler.zero_stamp_count, 1)
+        self.assertEqual(session.sampler.duplicate_stamp_count, 1)
+        session.resume()  # no matching pause
+        session.on_image(self.image_message(72))
+        self.assertIsInstance(session.error, CaptureStreamError)
+        self.assertIn("max_window_gap", str(session.error))
+
+    def test_resume_rejects_backward_stamp(self):
+        session = self.make_session()
+        session.on_image(self.image_message(10))
+        session.pause()
+        session.resume()
+        session.on_image(self.image_message(9))
+        self.assertIsInstance(session.error, CaptureStreamError)
+        self.assertEqual(session.sampler.out_of_order_stamp_count, 1)
+
+    def test_resume_before_first_rgb_restarts_watchdog(self):
+        clock = [0.0]
+        session = self.make_session(monotonic=lambda: clock[0])
+        session.pause()
+        clock[0] += 31.0
+        session.resume()
+        session.check_deadline()
+        self.assertFalse(session.source_stale)
+        clock[0] += session.config.source_timeout_sec
+        session.check_deadline()
+        self.assertTrue(session.source_stale)
+
+    def test_resume_interval_survives_time_sampling(self):
+        session = self.make_session()
+        session.on_image(self.image_message(10))
+        session.pause()
+        session.resume()
+        session.on_image(self.image_message(10, 400_000_000))  # below 500 ms period
+        session.on_image(self.image_message(10, 800_000_000))
+        self.assertIsNone(session.error)
+        self.assertEqual(session.skipped_images, 1)
+        self.assertEqual(session.writer.frame_count, 2)
 
     def test_backward_stamp_during_source_stale_never_reports_recovered(self):
         config = self.make_config(source_timeout_sec=2.0, max_window_gap_sec=5.0)

@@ -120,6 +120,16 @@ python3 -m viewer open <导出目录> --compare  # 并排对照点云和 3DGS
 
 带外部位姿的无人机数据从 [`configs/drone_with_poses.yaml`](configs/drone_with_poses.yaml) 开始；输入契约与全部配置项见 [`recon/docs/INPUTS.md`](recon/docs/INPUTS.md)。
 
+### 把场景交给仿真器和其他平台
+
+```bash
+recon run --config my_scene.yaml --package my_scene.f2t --events events.jsonl   # 重建完直接出场景包，事件流报告进度
+recon package build <导出目录> -o my_scene.f2t                                  # 已有导出只打包，秒级
+python3 recon/scenepkg/reader.py verify my_scene.f2t                           # 接入方校验；这个文件只用标准库，可单独拷走
+```
+
+场景包（`.f2t`）是一个 ZIP：三维高斯模型、采集相机、融合点云、缩略图和带 SHA-256 的清单，统一为 +Z 朝上、1 个单位 = 1 米；只用图像重建的场景在打包时整体转正，球谐一起转，画面不变。清单写明尺度是测量值还是假设。调用方式、包格式、读包接口和错误代码见[场景包接口协议](recon/docs/SCENE_PACKAGE.md)。
+
 ### 机载重建（ROS1 Noetic）
 
 ```bash

@@ -167,6 +167,8 @@ class WindowRecord:
     reconstruct_attempts: int = 0
     snapshot_bytes: int = 0
     captured_frames: int = 0
+    # New frames confirmed by this attempt's feedback; a cancelled result reports zero.
+    capture_feedback_frames: int = 0
     capture_goal_frames: int = 0
     new_frame_count: int = 0
     overlap_frame_count: int = 0

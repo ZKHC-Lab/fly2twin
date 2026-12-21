@@ -940,10 +940,7 @@ class ContinuousSession:
                     self._remove_snapshot(record)
             for record in self._windows:
                 if record.state == WINDOW_CAPTURING and not record.done.is_set():
-                    record.state = WINDOW_CANCELLED
-                    record.error = "stop_all"
-                    record.finished_monotonic = self._monotonic()
-                    record.done.set()
+                    self._window_terminal(record, WINDOW_CANCELLED, "stop_all")
             pending_capture = next(
                 (
                     record
@@ -1446,6 +1443,7 @@ class ContinuousSession:
                     client = self._capture_client_factory(role)
                     with self._lock:
                         self._capture_client = client
+                        record.capture_feedback_frames = 0
                     error = self._attempt_capture_window(
                         record, client, role, effective
                     )
@@ -2355,6 +2353,18 @@ class ContinuousSession:
     def _window_terminal(self, record: WindowRecord, state: str, error: str) -> None:
         if record.done.is_set():
             return
+        if (record.state == WINDOW_CAPTURING and state == WINDOW_CANCELLED
+                and record.capture_feedback_frames > 0):
+            # This window never reached window_pending, so the journal is the
+            # only way the export can distinguish it from an empty next goal.
+            self._write_journal({
+                "event": "window_capture_cancelled",
+                "session_id": self._session_id,
+                "window_index": record.window_index,
+                "scene_id": record.scene_id,
+                "capture_feedback_frames": record.capture_feedback_frames,
+                "reason": "STOP: unfinished capture discarded",
+            })
         record.state = state
         record.error = error
         record.finished_monotonic = self._monotonic()
@@ -2392,9 +2402,16 @@ class ContinuousSession:
             return f"snapshot removal failed: {type(error).__name__}: {error}"
 
     def _make_capture_feedback(self, record: WindowRecord):
+        attempt = record.capture_attempts
+
         def _on_feedback(feedback):
             with self._lock:
-                record.captured_frames = int(getattr(feedback, "frame_count", 0))
+                if record.capture_attempts != attempt or record.state != WINDOW_CAPTURING:
+                    return
+                record.capture_feedback_frames = max(
+                    record.capture_feedback_frames, int(getattr(feedback, "frame_count", 0))
+                )
+                record.captured_frames = record.capture_feedback_frames
                 stage = str(getattr(feedback, "stage", "") or "")
                 record.source_stale = stage == "SOURCE_STALE"
         return _on_feedback

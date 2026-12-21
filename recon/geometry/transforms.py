@@ -46,6 +46,16 @@ def interpolate(query_ns, times_ns, positions, quaternions, body_from_camera=Non
     return poses, valid
 
 
+def validate_c2w(poses, count):
+    if (poses.shape != (count, 4, 4) or not np.isfinite(poses).all()
+            or not np.allclose(poses[:, 3], [0, 0, 0, 1], atol=1e-7)):
+        raise ValueError('Invalid homogeneous c2w')
+    R = poses[:, :3, :3]
+    if (not np.allclose(R.transpose(0, 2, 1) @ R, np.eye(3), atol=1e-5)
+            or not np.allclose(np.linalg.det(R), 1, atol=1e-5)):
+        raise ValueError('c2w rotations must be proper rotations')
+
+
 def resize_K(K, width, height, source_width, source_height):
     sx, sy = width / source_width, height / source_height
     return np.array([[sx, 0, (sx - 1) / 2], [0, sy, (sy - 1) / 2], [0, 0, 1]]) @ K

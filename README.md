@@ -120,6 +120,16 @@ All seven stages run in order; the depth stage needs the VGGT-Omega weights. How
 
 For drone data with external poses, start from [`configs/drone_with_poses.yaml`](configs/drone_with_poses.yaml). The input contract and every configuration key are documented in [`recon/docs/INPUTS.md`](recon/docs/INPUTS.md).
 
+### Handing a scene to a simulator or another platform
+
+```bash
+recon run --config my_scene.yaml --package my_scene.f2t --events events.jsonl   # package right after the export, progress as JSON lines
+recon package build <export_dir> -o my_scene.f2t                                # package an existing export, in seconds
+python3 recon/scenepkg/reader.py verify my_scene.f2t                           # consumer side; this one file needs only the standard library
+```
+
+A scene package (`.f2t`) is a ZIP holding the Gaussian model, the capture cameras, the fused point cloud, a thumbnail and a manifest with SHA-256 checksums, all in metres with +Z up; image-only scenes are turned upright while packaging, SH colour included, so every view renders as before. The manifest says whether the scale was measured or assumed. Calls, format, reader API and error codes: [scene package protocol](recon/docs/SCENE_PACKAGE.md) (in Chinese).
+
 ### Onboard reconstruction (ROS1 Noetic)
 
 ```bash

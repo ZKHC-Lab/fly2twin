@@ -93,7 +93,7 @@ def test_phone_video_through_fusion_on_the_gpu(tmp_path, monkeypatch, ceres_cuda
 
     video = phone_scene.write_video(tmp_path)
     cache = phone_scene.write_depth_cache(tmp_path / 'depth')
-    monkeypatch.setattr(backends, 'infer_windows', lambda manifest, settings, folder: phone_scene.write_depth_cache(folder))
+    monkeypatch.setattr(backends, 'infer_windows', lambda manifest, settings, folder, *, require_overlap: phone_scene.write_depth_cache(folder))
     config = phone_scene.config(tmp_path, video, cache)
     config['sfm']['gpu'] = True
     root = run(config, through='fuse')
@@ -126,7 +126,7 @@ def test_fusion_on_the_gpu_gives_the_numpy_clouds(tmp_path, monkeypatch):
 
     video = phone_scene.write_video(tmp_path)
     cache = phone_scene.write_depth_cache(tmp_path / 'depth')
-    monkeypatch.setattr(backends, 'infer_windows', lambda manifest, settings, folder: phone_scene.write_depth_cache(folder))
+    monkeypatch.setattr(backends, 'infer_windows', lambda manifest, settings, folder, *, require_overlap: phone_scene.write_depth_cache(folder))
     clouds = {}
     for gpu in (False, True):
         config = phone_scene.config(tmp_path, video, cache)
@@ -173,6 +173,32 @@ def test_pair_medians_follow_the_requested_order(monkeypatch):
     for found, link in zip(both, (links[1], links[0])):
         expected = np.median(np.abs(vggt.link_residuals(link[2], link[3], np.repeat(link[4][None], len(link[2]), 0), np.repeat(link[5][None], len(link[2]), 0))))
         assert abs(found - expected) < 1e-9
+
+
+@pytest.mark.parametrize('depth_range', [None, (0.3, 4.)])
+def test_strided_projection_checks_full_neighbour_grid_without_edge_aliasing(depth_range):
+    from recon_core.fusion import frame_points
+    from recon.fusion.gpu import FramePoints
+
+    # A one-pixel shift maps source even columns onto target odd columns. The first
+    # column falls off the left edge; clamped edge pixels must not count as matches.
+    height, width = 7, 9
+    K = np.tile([[8., 0., 4.], [0., 8., 3.], [0., 0., 1.]], (3, 1, 1))
+    poses = np.tile(np.eye(4), (3, 1, 1))
+    poses[1, 0, 3] = .25
+    poses[2, 2, 3] = 2.  # projection depth zero: never counts as a visible neighbour
+    d = np.full((3, height, width), 2., np.float32)
+    d[1, :, 2::2] = 3.
+    good = np.ones_like(d, bool)
+    good[0, 2, 2] = False
+    adj = [[1, 2], [0], [0]]
+    keep = np.ones((4, 5), bool)
+    keep[:, 0] = False
+    keep[1, 1] = False
+    for project in (FramePoints(), frame_points):
+        xyz, mask = project(0, poses, K, d, good, adj, depth_range)
+        np.testing.assert_array_equal(mask, keep)
+        np.testing.assert_array_equal(xyz[-1], [1., .75, 2.])
 
 
 def test_fusion_on_the_gpu_rejects_the_depth_range_boundary_as_numpy_does():

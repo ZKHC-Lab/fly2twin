@@ -118,7 +118,7 @@ def drone_protocol(data, checkpoint, out, image, subsets, alignment_steps=200):
             alignment_steps=alignment_steps,
             lr=1e-4,
             frozen_gaussians=True,
-            target_rgb_used_for_alignment=True,
+            target_rgb_used_for_alignment=alignment_steps > 0 and len(data['test_indices']) > 0,
             aggregation='per-frame arithmetic mean',
             loss='L1 + .2*(1-SSIM valid)',
             parameterization='right-composed translation + continuous 6D rotation',
@@ -129,18 +129,20 @@ def drone_protocol(data, checkpoint, out, image, subsets, alignment_steps=200):
         frame = int(data['frame_ids'][index])
         base, K = data['c2w'][index : index + 1].detach(), data['K'][index : index + 1]
         target = torch.from_numpy(image(frame, w, h)).cuda().float()[None] / 255
-        pose = CameraDelta().cuda()
-        optimizer = torch.optim.Adam(pose.parameters(), lr=1e-4)
         with torch.no_grad():
             before = metrics(render(base, K), target)
-        for _ in range(alignment_steps):
-            objective = loss(render(pose(base), K), target)
-            optimizer.zero_grad(set_to_none=True)
-            objective.backward()
-            optimizer.step()
-        with torch.no_grad():
-            final_pose = pose(base)
-            after = metrics(render(final_pose, K), target)
+        final_pose, after = base, before
+        if alignment_steps > 0:
+            pose = CameraDelta().cuda()
+            optimizer = torch.optim.Adam(pose.parameters(), lr=1e-4)
+            for _ in range(alignment_steps):
+                objective = loss(render(pose(base), K), target)
+                optimizer.zero_grad(set_to_none=True)
+                objective.backward()
+                optimizer.step()
+            with torch.no_grad():
+                final_pose = pose(base)
+                after = metrics(render(final_pose, K), target)
         row = dict(frame=frame, index=int(index), before=before, after=after, seconds=time.perf_counter() - start)
         rows.append(row)
         before_poses.append(base[0].cpu().numpy())

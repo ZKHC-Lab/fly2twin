@@ -195,6 +195,36 @@ class OnboardTests(unittest.TestCase):
             np.testing.assert_array_equal(depth[0], 2.)
             np.testing.assert_array_equal(per_frame[0], 3.)  # a per-frame G4 scale wins over the window scale
 
+    def test_incremental_cache_distinguishes_late_pose_changes_and_survives_restart(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from drone3d_onboard.session import SessionFusion
+
+        # A later revision can supply a bracketing pose near the tail. Both snapshots have
+        # 34 owned frames and a long common prefix, but the penultimate depth row differs.
+        n, h, w = 40, 4, 6
+        meta = dict(model_image_size=[w, h], frame_ids=['f%d' % i for i in range(n)])
+        snapshot = SimpleNamespace(image_paths=list(range(n)))
+        depth = np.broadcast_to(np.arange(n, dtype=np.float32)[:, None, None], (n, h, w))
+
+        def record(missing):
+            poses = [{} if i != missing else None for i in range(n)]
+            return dict(window_index=2, result_manifest_sha256='1' * 64,
+                        alignment=dict(merge_frame_indices=list(range(5, n)), frame_poses=poses))
+
+        with tempfile.TemporaryDirectory() as cache, \
+                patch('drone3d_onboard.session._validated_window', return_value=(meta, snapshot)) as validate, \
+                patch('drone3d_onboard.session._prediction', return_value=(depth, np.ones_like(depth))), \
+                patch('drone3d_onboard.session.frame_image', side_effect=lambda i, h, w: np.full((h//2, w//2, 3), i, np.uint8)):
+            fusion = SessionFusion(cache)
+            for missing in [37, 38, 37, 38]:
+                win = fusion._window(record(missing))
+                expected = [i for i in range(5, n) if i != missing]
+                np.testing.assert_array_equal(np.load(win['folder']/'depth.npy')[:, 0, 0], expected)
+                np.testing.assert_array_equal(np.load(win['folder']/'image.npy')[:, 0, 0, 0], expected)
+                fusion = SessionFusion(cache)  # exercise the on-disk key, not just the in-memory dict
+            self.assertEqual(validate.call_count, 2)
+
     def test_incremental_fusion_matches_fresh_build_and_full_fusion(self):
         import cv2
         from types import SimpleNamespace
@@ -288,6 +318,15 @@ class OnboardTests(unittest.TestCase):
         from drone3d_onboard import ba
         self.assertTrue(callable(ba.run))
         self.assertNotIn('rospy', sys.modules)
+
+    def test_ba_chunk_plan(self):
+        from drone3d_onboard.ba import chunk_plan, CHUNK_ABOVE_FRAMES, CHUNK_FRAMES
+        self.assertEqual(chunk_plan(CHUNK_ABOVE_FRAMES), (None, None))  # at the threshold: one global BA
+        self.assertEqual(chunk_plan(3470), (CHUNK_FRAMES, CHUNK_FRAMES // 10))  # above it: blocks by default
+        self.assertEqual(chunk_plan(3470, 0), (None, None))  # 0 forces the global BA
+        self.assertEqual(chunk_plan(900, 800), (800, 80))  # an explicit size applies below the threshold too
+        self.assertEqual(chunk_plan(700, 800), (None, None))  # fewer frames than one block
+        self.assertEqual(chunk_plan(3470, 800, 50), (800, 50))
 
 
 if __name__ == '__main__':

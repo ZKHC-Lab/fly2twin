@@ -15,11 +15,12 @@ def missing_windows(delivered, journal=None):
 
     Window numbers count every window the session captured, failed ones included, so a number below the last
     delivered window without a formal record failed or was discarded. Windows after the last delivered one are
-    only known from the session journal (``journal_root/<sid>.jsonl``), which also gives the reasons.
+    only known from the session journal (``journal_root/<sid>.jsonl``), which also gives the reasons
+    and, for unfinished captures discarded at STOP, the number of new frames confirmed by feedback.
     """
     delivered = {int(i) for i in delivered}
     seen = set(range(max(delivered) + 1)) if delivered else set()
-    reasons = {}
+    details = {}
     checked = 'gaps between delivered windows only (run without the session journal)'
     if journal is not None:
         checked = 'session journal'
@@ -32,8 +33,13 @@ def missing_windows(delivered, journal=None):
             if isinstance(event, dict) and isinstance(event.get('window_index'), int):
                 seen.add(event['window_index'])
                 if event.get('reason'):
-                    reasons[event['window_index']] = str(event['reason'])
-    return [dict(window_index=i, reason=reasons.get(i, 'no formal record: failed, discarded at STOP, or its record is invalid'))
+                    detail = dict(reason=str(event['reason']))
+                    count = event.get('capture_feedback_frames')
+                    if event.get('event') == 'window_capture_cancelled' and type(count) is int and count > 0:
+                        detail['capture_feedback_frames'] = count
+                    details[event['window_index']] = detail
+    fallback = dict(reason='no formal record: failed, discarded at STOP, or its record is invalid')
+    return [dict(window_index=i, **details.get(i, fallback))
             for i in sorted(seen - delivered)], checked
 
 

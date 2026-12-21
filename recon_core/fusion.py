@@ -13,7 +13,7 @@ Two clouds with different aims come out of the same per-frame depth:
 Rules of the delivered cloud:
 
 Rules: keep pixels above the frame's confidence median and off depth edges;
-reproject each pixel into up to six neighbours (within 1.5 m, < 30 deg); a
+reproject the stride-2 source grid into the symmetric union of each view's top six neighbours (within 1.5 m, < 30 deg); a
 neighbour supports it when |log depth ratio| < 0.03; keep pixels supported by
 min(2, max(views that see it, 1)), with 0.3 m < depth < 4 m; stride 2; 2 cm voxels,
 enlarged until the cloud fits ``max_points``.
@@ -67,7 +67,7 @@ def symmetric_partners(ranked):
 
 
 def partners(poses):
-    """Neighbour lists: up to six views per frame, ranked by angle/30 + |distance - 0.3 m|."""
+    """Symmetric union of each view's six best neighbours; final lists can be longer."""
     from scipy.spatial import cKDTree
 
     centers, rotations = poses[:, :3, 3], poses[:, :3, :3]
@@ -107,31 +107,12 @@ def frame_points(i, poses, K, depth, good, neighbors, depth_range=DEPTH_RANGE_M)
     ``depth`` and ``good`` are indexed by frame (``depth[j]`` is H x W metric depth).
     ``depth_range`` None keeps every depth. Returns (xyz float64, keep mask on the stride-2 grid).
     """
-    depth_i = depth[i]
+    # Only the source is subsampled. A projected pixel can hit any neighbour row or column.
+    depth_i = np.asarray(depth[i])
     H, W = depth_i.shape
-    v, u = np.mgrid[0:H, 0:W]
-    Ki = K[i]
-    ray = np.stack([(u - Ki[0, 2]) / Ki[0, 0], (v - Ki[1, 2]) / Ki[1, 1], np.ones_like(u)], -1)
-    world = (ray * depth_i[..., None]).reshape(-1, 3) @ poses[i, :3, :3].T + poses[i, :3, 3]
-    support, seen = np.zeros(H * W, np.int16), np.zeros(H * W, np.int16)
-    for j in neighbors[i]:
-        depth_j = depth[j]
-        xyz = (world - poses[j, :3, 3]) @ poses[j, :3, :3]
-        z = xyz[:, 2]
-        front = z > 0.1
-        uu, vv = np.full(H * W, -1, int), np.full(H * W, -1, int)
-        uu[front] = np.rint(K[j, 0, 0] * xyz[front, 0] / z[front] + K[j, 0, 2]).astype(int)
-        vv[front] = np.rint(K[j, 1, 1] * xyz[front, 1] / z[front] + K[j, 1, 2]).astype(int)
-        inside = front & (uu >= 0) & (uu < W) & (vv >= 0) & (vv < H)
-        observed = np.full(H * W, np.nan)
-        observed[inside] = depth_j[vv[inside], uu[inside]]
-        seen += inside
-        support += inside & (np.abs(np.log(np.maximum(observed, 1e-6) / np.maximum(z, 1e-6))) < SUPPORT_LOG_RATIO)
-    mask = good[i] & (support.reshape(H, W) >= np.minimum(2, np.maximum(seen.reshape(H, W), 1)))
-    if depth_range is not None:
-        mask &= (depth_i > depth_range[0]) & (depth_i < depth_range[1])
-    keep = mask[::2, ::2]
-    return world.reshape(H, W, 3)[::2, ::2][keep], keep
+    rows, cols = np.mgrid[0:H:STRIDE, 0:W:STRIDE]
+    xyz, keep = _project_pixels(i, poses, K, depth, good, neighbors, depth_i, rows.ravel(), cols.ravel(), depth_range)
+    return xyz, keep.reshape(rows.shape)
 
 
 def supported_points(i, poses, K, depth, good, neighbors, rows, cols):
@@ -140,7 +121,11 @@ def supported_points(i, poses, K, depth, good, neighbors, rows, cols):
     Returns (xyz float64 of the pixels that pass, keep mask over the given pixels): the
     decisions ``frame_points`` takes for those pixels, at a cost proportional to their number.
     """
-    depth_i = np.asarray(depth[i])
+    return _project_pixels(i, poses, K, depth, good, neighbors, np.asarray(depth[i]), rows, cols, DEPTH_RANGE_M)
+
+
+def _project_pixels(i, poses, K, depth, good, neighbors, depth_i, rows, cols, depth_range):
+    """Source depth passed in explicitly to avoid a second disk read in live preview."""
     H, W = depth_i.shape
     d, n = depth_i[rows, cols], len(rows)
     Ki = K[i]
@@ -161,7 +146,8 @@ def supported_points(i, poses, K, depth, good, neighbors, rows, cols):
         seen += inside
         support += inside & (np.abs(np.log(np.maximum(observed, 1e-6) / np.maximum(z, 1e-6))) < SUPPORT_LOG_RATIO)
     keep = np.asarray(good[i])[rows, cols] & (support >= np.minimum(2, np.maximum(seen, 1)))
-    keep &= (d > DEPTH_RANGE_M[0]) & (d < DEPTH_RANGE_M[1])
+    if depth_range is not None:
+        keep &= (d > depth_range[0]) & (d < depth_range[1])
     return world[keep], keep
 
 

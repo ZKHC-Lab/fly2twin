@@ -73,3 +73,14 @@ def test_lio_poses_without_ba(tmp_path):
     manifest, source = load(package(tmp_path, ba=False))
     assert source == 'onboard LIO frame_pose'
     assert manifest['frames'][1]['c2w'][0][3] == 1.0
+
+
+def test_landing_ba_in_blocks_is_named_so(tmp_path):
+    root = package(tmp_path, ba=True)
+    meta = json.loads((root / 'manifest.json').read_text())
+    meta['onboard_ba']['sparse_model'] = 'onboard_ba/chunks'
+    (root / 'manifest.json').write_text(json.dumps(meta))
+    assert load(root)[1] == 'landing BA in blocks'
+    meta['onboard_ba']['sparse_model'] = 'onboard_ba/model_prior'
+    (root / 'manifest.json').write_text(json.dumps(meta))
+    assert load(root)[1] == 'landing global BA'

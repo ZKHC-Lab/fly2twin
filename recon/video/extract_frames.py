@@ -2,13 +2,17 @@
 
 Pass 1 decodes every frame at low resolution as luma only (no tone mapping) and
 records the Laplacian variance per frame.  Frames are then binned into
-`target_frames` equal spans of the source timeline and the sharpest frame of
-each span is kept, which gives uniform temporal coverage without motion blur.
+`target_frames` equal spans of frame numbers (equal in time when the phone
+recorded at a constant rate) and the sharpest frame of each span is kept,
+which gives uniform coverage without motion blur.
 With `motion_step` pass 1 also follows a grid of points from frame to frame, and
 the number of spans grows with the image motion of the whole video until two
-kept frames are on average `motion_step` apart; the spans stay equal in time.
-Pass 2 decodes the video once more with an HDR->SDR tone map (only when the
-source really is HLG/PQ) and writes just the selected frames.
+kept frames are on average `motion_step` apart; the spans stay equal in frame numbers.
+Pass 2 decodes the video once more with a conversion to SDR BT.709 (a tone map
+when the source is HLG/PQ, the Apple Log decoding plus the same tone map when it
+is Apple Log) and writes just the selected frames.  The time of each frame comes
+from the container's timestamps, so a recording that dropped frames keeps the
+times the frames were taken.
 
 Output: <out>/frames/<source_frame>.jpg plus <out>/extract.json; prepare_video turns them into the
 frame manifest of the prepare stage.
@@ -17,6 +21,7 @@ frame manifest of the prepare stage.
 import json
 import re
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -25,6 +30,40 @@ import numpy as np
 from recon.io.common import load_json
 
 HDR_TRANSFERS = {'arib-std-b67', 'smpte2084'}  # HLG (iPhone/Android default), PQ (HDR10)
+UNTAGGED = {None, '', 'unknown', 'unspecified', 'reserved'}
+HDR_MODES = ('auto', 'on', 'off', 'apple_log')
+
+# Apple Log (iPhone 15 Pro and later, "ProRes Log"; Apple Log Profile White Paper, Apple, 2023): code value P in
+# [0, 1] -> scene reflection R, 0.18 for an 18 % grey card. The file records BT.2020 primaries and matrix but no
+# transfer function (ffprobe: "unknown"). Values are read as video range (64-940), the ProRes convention, unless
+# the file says full range; iPhone files record no range. Not checked against a chart.
+APPLE_LOG = dict(R0=-0.05641088, Rt=0.01, c=47.28711236, beta=0.00964052, gamma=0.08550479, delta=0.69336945)
+# 100 % reflectance -> 203 cd/m2, the HLG reference white of ITU-R BT.2408, in the units of the HLG chain (npl=100,
+# 1.0 = 100 cd/m2): Apple Log footage then meets the same tone map, with the same peak of 10 (1000 cd/m2), as an
+# HLG recording of the same scene. A display choice, not a measured match of the two curves (camera exposure and the
+# HLG scene-to-display mapping differ). For grey, reflection above 10 / 2.03 = 4.9 (4.8 stops over grey) reaches the
+# top of the SDR range.
+APPLE_LOG_WHITE = 2.03
+APPLE_LOG_LUT_SIZE = 4096
+
+
+def apple_log_to_linear(code):
+    """Apple Log code value (0-1) -> scene reflection, the white paper's decoding; below black (R < 0) -> 0."""
+    k = APPLE_LOG
+    code = np.asarray(code, np.float64)
+    threshold = k['c'] * (k['Rt'] - k['R0']) ** 2
+    log = 2.0 ** ((code - k['delta']) / k['gamma']) - k['beta']
+    toe = np.sqrt(np.clip(code, 0.0, None) / k['c']) + k['R0']
+    return np.clip(np.where(code >= threshold, log, toe), 0.0, None)
+
+
+def write_apple_log_lut(path, size=APPLE_LOG_LUT_SIZE):
+    """1D .cube for ffmpeg's lut1d: Apple Log code value -> scene reflection x APPLE_LOG_WHITE, same on R, G, B."""
+    values = apple_log_to_linear(np.linspace(0.0, 1.0, size)) * APPLE_LOG_WHITE
+    lines = [f'LUT_1D_SIZE {size}', 'DOMAIN_MIN 0 0 0', 'DOMAIN_MAX 1 1 1']
+    lines += [f'{v:.9g} {v:.9g} {v:.9g}' for v in values]
+    Path(path).write_text('\n'.join(lines) + '\n')
+    return path
 
 
 def dump(path, value):
@@ -146,37 +185,171 @@ def probe(video):
         pix_fmt=stream.get('pix_fmt'),
         color_transfer=stream.get('color_transfer'),
         color_primaries=stream.get('color_primaries'),
+        color_space=stream.get('color_space'),
+        color_range=stream.get('color_range'),
         codec=stream.get('codec_name'),
+        make=(fmt.get('tags') or {}).get('com.apple.quicktime.make'),
         bytes=fmt_size,
     )
 
 
-def is_hdr(meta, mode):
-    if mode == 'on':
-        return True
+def colour_conversion(meta, mode):
+    """How pass 2 turns the decoded frames into SDR BT.709: 'none', 'hdr' (HLG/PQ tone map) or 'apple_log'.
+
+    `auto` decides from the stream's colour tags: HLG or PQ -> 'hdr'; the signature of iPhone ProRes Log as
+    measured (2026-12-14, iPhone 15 Pro camera app: made by Apple, ProRes, 10-bit 4:2:2, BT.2020 primaries and
+    matrix, no transfer function) -> 'apple_log'; any other 10/12-bit stream without a transfer function stops
+    here, since its curve cannot be told from the tags (an Apple HLG HEVC with its transfer tag removed would look
+    the same apart from codec and chroma) and guessing gives wrong colours: Log from other apps or codecs is set by
+    hand with `apple_log`. Everything else -> 'none'. `apple_log` by hand refuses a stream whose matrix is recorded
+    and is not BT.2020.
+    """
+    if mode not in HDR_MODES:
+        raise ValueError(f'extract.hdr must be one of {", ".join(HDR_MODES)}, not {mode!r}')
+    transfer = (meta.get('color_transfer') or '').lower() or None
+    deep = bool(meta.get('pix_fmt') and re.search(r'(10|12)(le|be)$', meta['pix_fmt']))
     if mode == 'off':
-        return False
-    transfer = (meta['color_transfer'] or '').lower()
+        return 'none'
+    if mode == 'apple_log':
+        if meta.get('color_space') not in (None, '', 'unknown', 'bt2020nc'):
+            raise ValueError(
+                f'extract.hdr: apple_log expects the BT.2020 matrix of Apple Log, and {meta["path"]} records '
+                f'{meta["color_space"]}'
+            )
+        return 'apple_log'
+    if mode == 'on':
+        if transfer in UNTAGGED:
+            raise ValueError(
+                f'extract.hdr: on tone-maps from the transfer function the file records, and {meta["path"]} records '
+                'none; set extract.hdr: apple_log for Apple Log, off to keep the coded values'
+            )
+        return 'hdr'
     if transfer in HDR_TRANSFERS:
-        return True
-    return bool(meta['pix_fmt'] and ('10le' in meta['pix_fmt'] or '12le' in meta['pix_fmt']))
+        return 'hdr'
+    if transfer in UNTAGGED and deep:
+        signature = (
+            (meta.get('make') or '').lower() == 'apple'
+            and meta.get('codec') == 'prores'
+            and meta.get('pix_fmt') == 'yuv422p10le'
+            and meta.get('color_primaries') == 'bt2020'
+            and meta.get('color_space') == 'bt2020nc'
+        )
+        if signature:
+            return 'apple_log'
+        raise ValueError(
+            f'{meta["path"]}: a {meta["pix_fmt"]} stream that records no transfer function '
+            f'(primaries {meta.get("color_primaries")}); its curve cannot be told: set extract.hdr to '
+            'apple_log, on (with a tagged HLG/PQ file) or off'
+        )
+    return 'none'
 
 
-def display_chain(meta, hdr, long_edge, scale_prefix=True):
-    """HDR->SDR conversion, then downscale to `long_edge` on the long side."""
+def display_chain(meta, conversion, long_edge, lut=None):
+    """Conversion to SDR BT.709 (`colour_conversion`), after a downscale to `long_edge` on the long side.
+
+    `lut`: the Apple Log .cube (`write_apple_log_lut`), needed for 'apple_log'; its path must not need escaping
+    inside a filter graph.
+    """
     width, height = meta['width'], meta['height']
     if width >= height:
         scale = f'scale={long_edge}:-2:flags=lanczos'
     else:
         scale = f'scale=-2:{long_edge}:flags=lanczos'
-    if not hdr:
+    if conversion == 'none':
         return f'{scale},setsar=1,format=yuv420p'
-    # Standard HLG/PQ -> BT.709 SDR chain; npl=100 maps diffuse white.
-    tonemap = (
-        'zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,'
-        'tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p'
+    if conversion == 'hdr':
+        # Standard HLG/PQ -> BT.709 SDR chain; npl=100 maps diffuse white.
+        tonemap = (
+            'zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,'
+            'tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p'
+        )
+        return f'{scale},{tonemap},setsar=1'
+    if conversion != 'apple_log':
+        raise ValueError(f'Unknown colour conversion {conversion!r}')
+    lut = str(lut or '<apple_log.cube>')
+    if not re.fullmatch(r'[\w./<>-]+', lut):
+        raise ValueError(f'The Apple Log LUT path {lut!r} would need escaping in an ffmpeg filter graph')
+    coded = apple_log_range(meta)
+    # The downscale keeps the coded range: swscale would otherwise turn a full-range stream into video range when it
+    # really scales and leave it when it does not, and the decoding below would see different values.
+    scale = f'{scale}:in_range={coded}:out_range={coded}'
+    # YUV -> RGB without touching the curve (zscale is told the data is linear on both sides), the white paper's
+    # decoding through the LUT, BT.2020 -> BT.709 primaries in linear light, then the HLG chain's tone map with its
+    # peak written out (ffmpeg would take it from HDR metadata, which log files do not carry).
+    chain = (
+        f'zscale=tin=linear:t=linear:pin=bt2020:p=bt2020:min=bt2020nc:m=bt2020nc:rin={coded}:r=pc,format=gbrpf32le,'
+        f'lut1d=file={lut}:interp=linear,'
+        'zscale=tin=linear:t=linear:pin=bt2020:p=bt709:npl=100,format=gbrpf32le,'
+        'tonemap=tonemap=hable:desat=0:peak=10,'
+        'zscale=tin=linear:t=bt709:pin=bt709:p=bt709:m=bt709:r=tv,format=yuv420p'
     )
-    return f'{scale},{tonemap},setsar=1'
+    return f'{scale},{chain},setsar=1'
+
+
+def apple_log_range(meta):
+    """'pc' when the stream records full range, else 'tv': video range (64-940), the ProRes convention; iPhone ProRes Log
+    records no range."""
+    return 'pc' if meta.get('color_range') in ('pc', 'full', 'jpeg') else 'tv'
+
+
+TONEMAP = dict(
+    none='none',
+    hdr='zscale linear npl=100 -> bt709 primaries -> hable -> bt709 transfer/matrix',
+    apple_log=(
+        f'BT.2020 RGB -> Apple Log decoding (white paper) x {APPLE_LOG_WHITE} -> bt709 primaries '
+        '-> hable, peak 10 -> bt709 transfer/matrix'
+    ),
+)
+
+
+def frame_times(video, decoded, fps):
+    """Presentation time of each decoded frame from the start, seconds, and a record of how it was obtained.
+
+    The times are the container's packet timestamps (demuxing only, no decoding), sorted into presentation order
+    and without the packets an edit list discards: frame n of the passthrough passes is the n-th of them. A phone
+    that cannot write its stream fast enough drops frames (one 4K ProRes walk: 7216 frames over 483 s, 790 gaps of
+    0.1-0.7 s), and frame number / average rate is then off by up to 11 s. If the timestamps are incomplete or
+    their count differs from the decoded frames, the times fall back to frame number / average rate, as recorded.
+    """
+    result = run(
+        ['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'packet=pts_time,flags', '-of', 'csv=p=0', str(video)],
+        capture_output=True,
+        text=True,
+    )
+    times, unusable = [], 0
+    for line in result.stdout.splitlines():
+        fields = line.strip().split(',')
+        if not fields[0]:
+            continue
+        if len(fields) > 1 and 'D' in fields[1]:
+            continue
+        try:
+            times.append(float(fields[0]))
+        except ValueError:
+            unusable += 1
+    times = np.sort(np.asarray(times, np.float64))
+    fallback = np.arange(decoded, dtype=np.float64) / fps
+    why = None
+    if unusable or len(times) != decoded:
+        why = f'{len(times)} packet timestamps ({unusable} unusable) for {decoded} decoded frames'
+    elif not np.isfinite(times).all() or (decoded > 1 and not (np.diff(times) > 0).all()):
+        why = 'packet timestamps that are not finite or repeat'
+    if why:
+        return fallback, dict(source='frame number / average frame rate', reason=why)
+    times = times - times[0]
+    record = dict(source='packet timestamps')
+    if decoded > 2:
+        step = np.diff(times)
+        nominal = float(np.median(step))
+        gaps = step > 1.5 * nominal
+        record.update(
+            nominal_interval_s=nominal,
+            gaps_over_1p5_intervals=int(gaps.sum()),
+            longest_gap_s=float(step.max()),
+            duration_in_gaps=float(step[gaps].sum() / max(times[-1], 1e-9)),
+            largest_difference_from_number_over_rate_s=float(np.abs(times - fallback).max()),
+        )
+    return times, record
 
 
 def flow_grid(width, height, columns=24, rows=14):
@@ -261,7 +434,7 @@ def sharpness_scan(meta, video, width, motion=False, decode=([], '', 'cpu')):
 
 
 def select(sharpness, target, minimum):
-    """Sharpest frame inside each of `target` equal timeline bins."""
+    """Sharpest frame inside each of `target` equal bins of frame numbers (equal in time at a constant frame rate)."""
     total = len(sharpness)
     count = int(min(target, total))
     if count <= 0:
@@ -293,7 +466,7 @@ def frames_for_motion(motion, step, minimum, cap):
     not be followed: such a frame counts as one of median motion). The count is the motion of the whole video
     divided by `step`, at most `cap`, and never fewer than `minimum` (the count without a step).
 
-    Only the number comes from the motion. Where the frames go stays with `select` (equal time bins, the
+    Only the number comes from the motion. Where the frames go stays with `select` (equal bins of frame numbers, the
     sharpest frame of each): bins of equal motion were measured as well (2026-11-27/29) and gave 0.3-0.6 dB
     lower held-out PSNR at the same number of frames on two videos (-0.55, -0.31) and 0.2-0.5 dB lower with
     more frames (-0.49, -0.17), because they move frames from slow passages to fast ones, where the frames are
@@ -312,7 +485,7 @@ def frames_for_motion(motion, step, minimum, cap):
     )
 
 
-def extract(video, out, dense, keep, meta, hdr, long_edge, quality, decode=([], '', 'cpu')):
+def extract(video, out, dense, keep, meta, conversion, long_edge, quality, decode=([], '', 'cpu'), lut=None):
     """Single pass with an explicit frame-number select expression.
 
     `frames_sfm/` receives every dense frame; `frames/` links the kept frames.
@@ -325,7 +498,7 @@ def extract(video, out, dense, keep, meta, hdr, long_edge, quality, decode=([], 
     folder.mkdir(parents=True)
     expression = '+'.join(f'eq(n\\,{index})' for index in dense)
     options, first, _ = decode
-    chain = f"{first}select='{expression}',{display_chain(meta, hdr, long_edge)}"
+    chain = f"{first}select='{expression}',{display_chain(meta, conversion, long_edge, lut)}"
     cmd = [
         'ffmpeg',
         '-v',
@@ -398,14 +571,14 @@ def extract_frames(
     every selected frame; 'subset' keeps every max(1, sfm_multiple)-th selected frame.
     motion_step: None keeps target_frames x multiple frames whatever the video. A fraction of the frame width
     keeps as many more as the image motion of the whole video asks for at that step between kept frames, up to
-    max_frames (`frames_for_motion`); the frames are still the sharpest of equal time bins.
+    max_frames (`frames_for_motion`); the frames are still the sharpest of equal bins of frame numbers.
     `prepare_video` passes the kept frames to both pose estimation and the later stages.
     gpu: decode on the GPU (NVDEC, `decoder`); the frames are the same bytes as with the software decoder.
     """
     if not isinstance(gpu, bool):
         raise ValueError(f'extract.gpu must be true or false, not {gpu!r}')
-    if hdr not in ('auto', 'on', 'off'):
-        raise ValueError(f'extract.hdr must be auto, on or off, not {hdr!r}')
+    if hdr not in HDR_MODES:
+        raise ValueError(f'extract.hdr must be one of {", ".join(HDR_MODES)}, not {hdr!r}')
     if train_subset not in ('all', 'subset'):
         raise ValueError(f'extract.train_subset must be all or subset, not {train_subset!r}')
     number = isinstance(motion_step, (int, float)) and not isinstance(motion_step, bool)
@@ -418,12 +591,14 @@ def extract_frames(
     if not video.is_file():
         raise FileNotFoundError(f'Video not found: {video}')
     meta = probe(video)
-    hdr_on = is_hdr(meta, hdr)
-    print(json.dumps(dict(event='probe', **meta, hdr=hdr_on)), flush=True)
+    conversion = colour_conversion(meta, hdr)
+    print(json.dumps(dict(event='probe', **meta, conversion=conversion)), flush=True)
 
     started = time.perf_counter()
     decode = choose_decoder(video, meta, gpu)
     sharpness, scan_height, motion = sharpness_scan(meta, video, scan_width, motion=motion_step is not None, decode=decode)
+    times, timing = frame_times(video, len(sharpness), meta['fps'])
+    print(json.dumps(dict(event='frame_times', **timing)), flush=True)
     multiple = max(1, sfm_multiple)
     count, by_motion = target_frames * multiple, None
     if motion_step is not None:
@@ -440,22 +615,34 @@ def extract_frames(
     picked = np.array([sharpness[i] for i in frames])
     median = float(np.median(picked))
     blurry = [int(frames[i]) for i in np.flatnonzero(picked < 0.3 * median)]
-    extraction = extract(video, out, dense, frames, meta, hdr_on, long_edge, quality, decode=decode)
+    with tempfile.TemporaryDirectory(prefix='apple_log_') as scratch:
+        lut = write_apple_log_lut(Path(scratch) / 'apple_log.cube') if conversion == 'apple_log' else None
+        extraction = extract(video, out, dense, frames, meta, conversion, long_edge, quality, decode=decode, lut=lut)
 
     rows = [
-        dict(index=int(i), frame=int(f), sharpness=float(sharpness[f]), time_s=round(float(f) / meta['fps'], 3))
+        dict(index=int(i), frame=int(f), sharpness=float(sharpness[f]), time_s=round(float(times[f]), 3))
         for i, f in enumerate(frames)
     ]
     dump(
         out / 'extract.json',
         dict(
             video=meta,
-            hdr=hdr_on,
+            hdr=conversion != 'none',
             hdr_mode=hdr,
-            tonemap=(
-                'zscale linear npl=100 -> bt709 primaries -> hable -> bt709 transfer/matrix' if hdr_on else 'none'
+            conversion=conversion,
+            tonemap=TONEMAP[conversion],
+            apple_log=(
+                dict(
+                    constants=APPLE_LOG,
+                    white=APPLE_LOG_WHITE,
+                    lut_size=APPLE_LOG_LUT_SIZE,
+                    coded_range=apple_log_range(meta),
+                    range_recorded_in_file=meta.get('color_range'),
+                )
+                if conversion == 'apple_log' else None
             ),
-            filter_chain=display_chain(meta, hdr_on, long_edge),
+            filter_chain=display_chain(meta, conversion, long_edge),
+            frame_times=timing,
             decoder=decode[2],
             long_edge=long_edge,
             decoded_frames=len(sharpness),
@@ -464,7 +651,7 @@ def extract_frames(
             selected_frames=len(frames),
             sfm_frames=len(dense),
             sfm_multiple=multiple,
-            selection='equal timeline bins'
+            selection='equal bins of frame numbers'
             + ('' if by_motion is None else ', their number from the image motion of the whole video')
             + '; sharpest frame per bin (Laplacian variance on low-res luma); '
             'with train_subset: subset, later stages keep every sfm_multiple-th bin',
@@ -485,7 +672,7 @@ def extract_frames(
                 event='complete',
                 selected=len(frames),
                 decoded=len(sharpness),
-                hdr=hdr_on,
+                conversion=conversion,
                 sharpness_median=median,
                 blurry=len(blurry),
                 seconds=round(time.perf_counter() - started, 1),

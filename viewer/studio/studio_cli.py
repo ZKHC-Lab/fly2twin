@@ -388,6 +388,12 @@ def inspect_viewer(args):
         print(f"- [{method.get('id')}] {method.get('title', '')}：{detail}")
     for asset in catalog.get("assets") or []:
         kind = "高斯场景" if asset.get("splat") or asset.get("manifest") else "点云"
+        surface = asset.get("surface")
+        if surface:
+            kind = f"三角网格（{surface['vertices']:,} 顶点，{surface['faces']:,} 面）"
+            if surface["patches"]:
+                kind += (f"，{surface['patchCount']:,} 个有界平面片，{len(surface['queries']):,} 个查询机位"
+                         f"（其中路线 {surface['routeCount']:,} 个）")
         print(f"- 资产 [{asset.get('id')}] {asset.get('title', '')}：{kind}")
     return 0
 
@@ -596,7 +602,7 @@ def build_parser():
 
     def add_inputs(sub):
         sub.add_argument(
-            "inputs", nargs="*", help="场景目录、scene.json 或 PLY 文件；只给 --config 时可省略"
+            "inputs", nargs="*", help="场景目录、scene.json、表面包目录或点云/三角网格 PLY；只给 --config 时可省略"
         )
         sub.add_argument("--config", help="旧版点云 JSON 配置，作为目录中的方法列表")
         sub.add_argument("--label", action="append", default=[], help="按位置给裸 PLY 命名；使用时数量须与全部输入一致，场景不取此名")

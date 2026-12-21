@@ -1,10 +1,102 @@
 import json
 import sqlite3
+from contextlib import closing
 import numpy as np
 import pytest
+from recon import pipeline
 from recon.pipeline import fingerprint
 from recon.poses.merge import merge
 from recon.poses.database import MAX_IMAGE_ID
+
+
+def test_only_pose_rejects_modified_prepared_camera(tmp_path):
+    cv2 = pytest.importorskip('cv2')
+    assert cv2.imwrite(str(tmp_path / 'image.png'), np.zeros((8, 8, 3), np.uint8))
+    frames = [dict(frame_id=i, timestamp_ns=i, path='image.png', c2w=np.eye(4).tolist()) for i in range(3)]
+    manifest = tmp_path / 'manifest.json'
+    manifest.write_text(json.dumps(dict(resolution=[8, 8], K=np.eye(3).tolist(), frames=frames)))
+    cfg = dict(manifest=str(manifest), output=str(tmp_path / 'out'), split=dict(exclude_blur=False))
+    root = pipeline.run(cfg, through='prepare')
+    path = root / 'prepare/inputs.npz'
+    with np.load(path) as z:
+        data = dict(z)
+    data['c2w'][0, 0, 3] = 123
+    np.savez(path, **data)
+    for options in [dict(through='pose'), dict(only='pose')]:
+        with pytest.raises(RuntimeError, match='Cached prepare artifact changed'):
+            pipeline.run(cfg, **options)
+        assert not (root / 'pose').exists()
+
+
+@pytest.fixture
+def staged(tmp_path, monkeypatch):
+    cfg = dict(manifest='frames.json', output=str(tmp_path))
+    monkeypatch.setattr(pipeline, 'fingerprint', lambda cfg: 'run')
+    monkeypatch.setattr(pipeline, 'prepare', lambda cfg, out: (out / 'inputs.npz').write_bytes(b'inputs'))
+
+    def pose(cfg, out, root):
+        with closing(sqlite3.connect(out / 'matches.db')) as db:
+            db.execute('PRAGMA journal_mode=WAL')
+            db.execute('CREATE TABLE matches (x)')
+
+    monkeypatch.setattr(pipeline, 'pose', pose)
+    monkeypatch.setattr(pipeline, 'depth', lambda cfg, out, root: (out / 'source.json').write_text('{}'))
+    return cfg, pipeline.run(cfg, through='pose')
+
+
+@pytest.mark.parametrize('problem', ['missing_marker', 'missing_file', 'fingerprint', 'empty', 'malformed'])
+def test_only_depth_checks_even_indirect_prerequisites(staged, problem):
+    cfg, root = staged
+    marker = root / 'prepare/complete.json'
+    record = json.loads(marker.read_text())
+    if problem == 'missing_marker':
+        marker.unlink()
+    elif problem == 'missing_file':
+        (root / 'prepare/inputs.npz').unlink()
+    elif problem == 'fingerprint':
+        marker.write_text(json.dumps(dict(record, fingerprint='wrong')))
+    elif problem == 'empty':
+        marker.write_text(json.dumps(dict(record, outputs={})))
+    else:
+        marker.write_text('{')
+    with pytest.raises(RuntimeError, match='prepare'):
+        pipeline.run(cfg, only='depth')
+    assert not (root / 'depth').exists()
+
+
+@pytest.mark.parametrize('name', ['manifest.json', 'selection.json', 'subsets.json'])
+def test_unrecorded_pose_file_cannot_shadow_prepared_input(staged, name):
+    cfg, root = staged
+    (root / 'pose' / name).write_text('{}')
+    with pytest.raises(RuntimeError, match='pose'):
+        pipeline.run(cfg, only='depth')
+
+
+def test_only_checks_wal_without_checkpointing_even_for_cached_target(staged):
+    cfg, root = staged
+    (root / 'pose/notes.log').write_text('not an input')
+    with closing(sqlite3.connect(root / 'pose/matches.db')) as writer:
+        writer.execute('SELECT * FROM matches').fetchall()
+        assert pipeline.run(cfg, through='prepare', only='depth') == root
+        assert (root / 'depth/complete.json').is_file()
+        writer.execute('INSERT INTO matches VALUES (1)')
+        writer.commit()
+        wal = root / 'pose/matches.db-wal'
+        before = wal.read_bytes()
+        assert before
+        for options in [dict(only='depth'), dict(through='depth')]:
+            with pytest.raises(RuntimeError, match='Cached pose artifact changed'):
+                pipeline.run(cfg, **options)
+            assert wal.read_bytes() == before
+
+
+def test_fingerprint_checked_on_cached_target_and_regular_resume(staged):
+    cfg, root = staged
+    marker = root / 'pose/complete.json'
+    marker.write_text(json.dumps(dict(json.loads(marker.read_text()), fingerprint='wrong')))
+    for options in [dict(only='pose'), dict(through='pose')]:
+        with pytest.raises(RuntimeError, match='pose'):
+            pipeline.run(cfg, **options)
 
 
 def test_cache_invalidates_bytes_and_config(tmp_path):

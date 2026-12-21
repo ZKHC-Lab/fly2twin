@@ -12,7 +12,8 @@ def stage(name, start):
     row = dict(
         stage=name,
         seconds=time.perf_counter() - start,
-        peak_rss_mib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024,
+        peak_rss_mib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024,  # whole process so far, not this stage
+        end_epoch_s=time.time(),
     )
     print(json.dumps(row), flush=True)
     return row
@@ -132,15 +133,20 @@ def reconstruct(data, images, out, settings):
     merge(data, db, out / 'xfeat.npz', out / 'mixed.db')
     stage('merge', tick)
     tick = time.perf_counter()
-    build(
-        data,
-        out / 'mixed.db',
-        images,
-        out,
-        sigma=settings.get('position_sigma_m', 0.05),
-        rotation_sigma_deg=settings.get('rotation_sigma_deg'),
-        gpu=gpu,
+    options = dict(
+        sigma=settings.get('position_sigma_m', 0.05), rotation_sigma_deg=settings.get('rotation_sigma_deg'), gpu=gpu
     )
+    size = settings.get('ba_chunk_frames')
+    if size and len(data['frame_ids']) > size:
+        from .chunks import build_chunked
+
+        overlap = settings.get('ba_chunk_overlap') or max(1, size // 10)
+        build_chunked(
+            data, out / 'mixed.db', images, out, size, overlap, log=lambda row: print(row, flush=True),
+            by=settings.get('ba_chunk_by', 'graph'), **options
+        )
+    else:
+        build(data, out / 'mixed.db', images, out, **options)
     stage('global_ba', tick)
     dump(
         out / 'report.json',
@@ -152,5 +158,6 @@ def reconstruct(data, images, out, settings):
             input_frames=len(data['frame_ids']),
             feature_sources=['SIFT', 'XFeat'],
             candidate_pairs=len(pairs),
+            ba_chunk_frames=size if size and len(data['frame_ids']) > size else None,
         ),
     )

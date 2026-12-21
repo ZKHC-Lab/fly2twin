@@ -43,6 +43,10 @@ def same_config(a, b):
 
 
 def train(data, out, folder, image, settings):
+    budget = settings.get('max_gaussians')
+    if budget is not None and len(data['points']) > budget:
+        raise ValueError(f"train.max_gaussians={budget} is below the initial cloud size {len(data['points'])}; "
+                         'raise the budget or explicitly lower the fusion initialisation cap')
     seed = int(settings.get("seed", 42))
     plan = schedule(
         len(data["train_indices"]),
@@ -96,7 +100,7 @@ def train(data, out, folder, image, settings):
 
         camera = CameraResidual(len(train_ids)).cuda()
         camera_optimizer = torch.optim.Adam(camera.parameters(), lr=float(settings.get('pose_lr', 1e-5)))
-    strategy = BaselineStrategy(**plan["strategy"], reset_at_zero=settings.get('reset_at_zero', False))
+    strategy = BaselineStrategy(**plan["strategy"], reset_at_zero=settings.get('reset_at_zero', False), max_gaussians=budget)
     strategy.check_sanity(splats, optimizers)
     state = strategy.initialize_state(scene_scale=data['scene_scale'])
     scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizers['means'], gamma=0.01 ** (1 / steps))
@@ -132,6 +136,8 @@ def train(data, out, folder, image, settings):
         loader_workers=workers,
     )
     config['training_settings'] = {k: v for k, v in settings.items() if k != 'gpu_cache_gb'}
+    if budget is None:
+        config['strategy'].pop('max_gaussians')  # preserve the previous checkpoint configuration
     if not depth_lambda:
         config.update(depth_loss=None, prior_resize=None, cpu_prior_cache_frames=0)
     if data.get('arbitrary_scale', False):

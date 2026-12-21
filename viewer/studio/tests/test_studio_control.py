@@ -278,7 +278,7 @@ class ControlTests(unittest.TestCase):
             ("sync", {"camera": "yes"}),
             ("select", {"side": "middle"}),
             ("select", {"asset": ""}),
-            ("select", {"representation": "mesh"}),
+            ("select", {"representation": "volume"}),
             ("events", {"since": -1}),
             ("snapshot", {"width": 8}),
             ("state", []),

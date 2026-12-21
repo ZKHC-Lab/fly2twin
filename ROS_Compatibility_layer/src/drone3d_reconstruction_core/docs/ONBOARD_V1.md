@@ -161,7 +161,9 @@ python3 -m drone3d_onboard.export \
 
 交付目录包括：
 
-- `manifest.json`：版本 1、米制 Z-up、c2w 约定、新外参、偏移位置/取值、全尺寸 CameraInfo（含畸变）、采集参数、窗口清单和 SHA-256，以及 `windows_missing`：这次飞行里没进交付包的窗口号和原因（缺位姿、采集失败、重建失败、STOP 时被丢弃）。导出必须给 `--journal-root`（连续会话 profile 的 `journal_root`）：窗口的结局只完整地记在会话日志里，尤其是最后一个交付窗口之后丢的窗口（再发一次 STOP 丢弃的排队窗口、内存保护停掉的窗口）。确实没有日志时写 `--no-journal`，这时只能从交付窗口之间的空号找出缺的窗口（窗口号把失败的窗口也算在内）。`windows_missing_checked_against` 写明这次是按哪种方式查的，导出命令也会把缺的窗口逐个打印出来。STOP 时还没采完的那个窗口不在其中。交付包校验通过只说明包本身完整，飞行有没有缺段看这一项。
+- `manifest.json`：版本 1、米制 Z-up、c2w 约定、新外参、偏移位置/取值、全尺寸 CameraInfo（含畸变）、采集参数、窗口清单和 SHA-256，以及 `windows_missing`：这次飞行里没进交付包的窗口号和原因（缺位姿、采集失败、重建失败、STOP 时被丢弃）。交付包校验通过只说明包本身完整，飞行有没有缺段还要看这一项。
+  - 导出时给 `--journal-root`（连续会话 profile 的 `journal_root`），才能查到最后一个交付窗口之后被丢弃的窗口。确实没有日志时写 `--no-journal`，这时只能查交付窗口之间的空号。`windows_missing_checked_against` 写明核对方式，导出命令逐个打印缺窗和原因。
+  - STOP 取消未完成的末窗，不送去重建，也不计为失败。若调度器收到过该次采集已写入新帧的反馈，会话日志就记一条 `window_capture_cancelled`。导出时 `windows_missing` 中该窗的 `capture_feedback_frames` 是反馈确认的新采帧数，不含与上一窗共享的帧；反馈丢失时可能少于实际写入数。没有收到正帧数反馈时，不凭已经发出采集请求就报缺窗。
 - `keyframes/NNNNNN.jpg`：CameraInfo 分辨率的原尺寸图像（本机台架为 1280×720），JPEG q95。
 - `poses.npz`：`frame_ids`（交付包连续编号）、`timestamp_ns`、`c2w`（Nx4x4）、`K`（Nx3x3）、`blur`、`revisit_log_scale`（每帧的回访修正量，对数尺度；`--no-revisit` 时没有这个数组）。原会话帧 ID 在 manifest 的 `source_frame_id` 中保留。
 - `windows/NNNNNN.npz`：每窗原始 Omega `depth` / `confidence`、`depth_scale`、`frame_depth_scale`（每模型帧一个；没有逐帧尺度时等于窗口尺度；本窗拥有的帧已乘上回访修正量，与 `cache/depth_m.npy` 相差不超过 float32 舍入；与上一窗共享的帧和 `depth_scale` 保持求解出的尺度）、模型分辨率 K、原帧 ID、时间、拥有帧索引。米制深度为原始深度乘该帧尺度，不乘第二次 gauge。
@@ -209,7 +211,7 @@ systemd-run --user --scope -q -p MemoryMax=16G \
 
 直接调用 `recon.poses.prior.reconstruct`（与离线端精化同一份代码）：时序邻居 15、空间半径 1.5 m/45°、每帧最多 30 空间邻居；SIFT 与 XFeat 匹配集合合并；固定内参、σ=0.05 m 笛卡尔 LIO 位置先验；16→8→4 px 三轮三角化、BA、过滤，三角化角度下限 1.5°、每轮最多 100 次迭代。没有固定相机，沿用全局 G 的 pose-prior adjuster；该接口会先全局对齐，因此不能拿来实现锚定相机。只要求解 usable，不把迭代上限写成已收敛。
 
-结果保存在 `onboard_ba/`：`cameras.npz`、`model_prior/` 稀疏模型、各轮求解记录、合并数据库、`timing_quality.json`、`epipolar.json`。成功后最后一步原子写入 `onboard_ba/record.json`：位姿/模型入口、质量判据、`onboard_ba/` 里各文件的哈希，以及交付包 `manifest.json` 的 SHA-256（离线端读交付包时核对它，对不上就拒绝）。交付包的 `manifest.json` 不改：自动清理按导出时记下的哈希核对它，2026-12-01 之前的版本把 BA 结果写回 `manifest.json`，做过 BA 的会话因此再也不会被自动清理，那样的旧交付包要手工删除源会话。离线端两种写法都能读（读新写法要 2026-12-01 及以后的离线代码，旧代码会静默改用 LIO 位姿，`prepare/delivery.json` 的 `pose_source` 能看出来），读之前核对 `record.json` 里 `cameras.npz` 的哈希；质量判据没过时照样用 BA 位姿，但 `pose_source` 里写明哪几条没过；质量不达标也如实记录，不能仅凭命令退出0宣称验收通过。已有结果拒绝覆盖。BA 所有输入相机保留，有观测比例另算，不能以注册数量冒充视觉约束覆盖率。相邻 Sampson 指标先算每个匹配对内 sqrt-Sampson 中位，再取 pair 间 P50/P90；这些是 BA 输入匹配，不是独立真值。
+结果保存在 `onboard_ba/`：`cameras.npz`、`model_prior/` 稀疏模型（超过 2000 帧默认分块平差，这时是 `chunks/` 下每块一个稀疏模型和 `partition.npz`，`record.json` 里 `sparse_model` 指向 `onboard_ba/chunks`；`--chunk-frames 0` 强制一次整体平差）、各轮求解记录、合并数据库、`timing_quality.json`、`epipolar.json`。成功后最后一步原子写入 `onboard_ba/record.json`：位姿/模型入口、质量判据、`onboard_ba/` 里各文件的哈希，以及交付包 `manifest.json` 的 SHA-256（离线端读交付包时核对它，对不上就拒绝）。交付包的 `manifest.json` 不改：自动清理按导出时记下的哈希核对它，2026-12-01 之前的版本把 BA 结果写回 `manifest.json`，做过 BA 的会话因此再也不会被自动清理，那样的旧交付包要手工删除源会话。离线端两种写法都能读（读新写法要 2026-12-01 及以后的离线代码，旧代码会静默改用 LIO 位姿，`prepare/delivery.json` 的 `pose_source` 能看出来），读之前核对 `record.json` 里 `cameras.npz` 的哈希；质量判据没过时照样用 BA 位姿，但 `pose_source` 里写明哪几条没过；质量不达标也如实记录，不能仅凭命令退出0宣称验收通过。已有结果拒绝覆盖。BA 所有输入相机保留，有观测比例另算，不能以注册数量冒充视觉约束覆盖率。相邻 Sampson 指标先算每个匹配对内 sqrt-Sampson 中位，再取 pair 间 P50/P90；这些是 BA 输入匹配，不是独立真值。
 
 此参考 BA 接受零畸变共享 PINHOLE 相机；非零畸变必须先做经验证的去畸变，不会忽略畸变继续求解。
 

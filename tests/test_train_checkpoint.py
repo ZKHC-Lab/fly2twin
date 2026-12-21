@@ -22,7 +22,7 @@ def test_train_stage_resumes_from_its_checkpoint(tmp_path, monkeypatch):
 
     video = phone_scene.write_video(tmp_path)
     cache = phone_scene.write_depth_cache(tmp_path / 'depth')
-    monkeypatch.setattr(backends, 'infer_windows', lambda manifest, settings, folder: phone_scene.write_depth_cache(folder))
+    monkeypatch.setattr(backends, 'infer_windows', lambda manifest, settings, folder, *, require_overlap: phone_scene.write_depth_cache(folder))
 
     def config(name):
         cfg = phone_scene.config(tmp_path, video, cache)
@@ -74,7 +74,7 @@ def test_frames_cached_on_the_gpu_are_the_loaders(tmp_path, monkeypatch):
 
     video = phone_scene.write_video(tmp_path)
     cache = phone_scene.write_depth_cache(tmp_path / 'depth')
-    monkeypatch.setattr(backends, 'infer_windows', lambda manifest, settings, folder: phone_scene.write_depth_cache(folder))
+    monkeypatch.setattr(backends, 'infer_windows', lambda manifest, settings, folder, *, require_overlap: phone_scene.write_depth_cache(folder))
     seen = []
     l1 = training.F.l1_loss
     monkeypatch.setattr(training.F, 'l1_loss', lambda rgb, target: seen.append(('rgb', float(target.double().sum()))) or l1(rgb, target))

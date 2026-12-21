@@ -1,6 +1,6 @@
 # 飞境三维工作台
 
-在仓库根目录运行三维工作台，可以查看重建结果、对照点云和三维高斯（3DGS），也可以把镜头转到问题位置，交给另一个人或 AI 查看。两栏可分别选点云或 3DGS；人和 AI 共用同一个可见的标签页，鼠标接管时会停下正在执行的镜头运动。工具只读输入；不会取帧、改点序、改尺度、重训或补出未观测区域。普通使用需要 Python 3.8 及以上（使用 `math.isqrt`）和支持 WebGL2 的现代浏览器，不需要联网。Node.js 只在跑测试时用，测试版本为 22.23.2。
+在仓库根目录运行三维工作台，可以从同一机位对照点云、三维高斯（3DGS）、有界平面片和三角网格，也可以把镜头转到问题位置，交给另一个人或 AI 查看。人和 AI 共用同一个可见的标签页，鼠标接管时会停下正在执行的镜头运动。工具只读输入；不会取帧、改尺度、重训或补出未观测区域。普通使用需要 Python 3.8 及以上和支持 WebGL2 的现代浏览器，不需要联网。Node.js 只在跑测试时用，测试版本为 22.23.2。
 
 相关说明：[点云输入、配置和独立点云页](POINTCLOUD.md) · [帧来源与筛选](PROVENANCE.md)。
 
@@ -12,14 +12,33 @@ python3 -m viewer open /path/to/export --compare --ready-file /tmp/my-scene.json
 # 也接受多个导出、RGB PLY、旧点云配置，或其中的组合
 python3 -m viewer open /path/to/a.ply /path/to/b.ply --compare
 python3 -m viewer inspect /path/to/export --json
+# 一个解压后的表面包：默认左侧有界平面片，右侧实际三角网格
+python3 -m viewer open /path/to/unpacked-surface --compare
+# 只看三角网格
+python3 -m viewer open /path/to/surface.ply
 ```
 
 `open` 默认打开可见浏览器；找到 Edge/Chromium 时使用独立配置，找不到时调用系统默认浏览器，服务在前台运行，Ctrl+C 结束。`inspect` 不启动浏览器。只想验证目录用 `inspect`，不要为 AI 另起一个无头浏览器。纯静态演示用 `python3 -m viewer.tools.demo /path/to/export`，不提供点云帧来源服务或 AI 控制。
 
-- 每栏用表头选场景和“点云 / 3DGS”；点 A/B 可以选操作侧。相机联动同步位置、注视点、滚转和投影，不只是同步鼠标位移。有真实采集内参时保留原主点和画幅，多出来的区域留黑。不同导出的坐标系未声明相同时默认不联动；手动联动不会替你配准几何。
+- 每栏用表头选场景和表示方式；点 A/B 可以选操作侧。相机联动同步位置、注视点、滚转和投影，不只是同步鼠标位移。有真实采集内参时保留原主点和画幅，多出来的区域留黑。不同导出的坐标系未声明相同时默认不联动；手动联动不会替你配准几何。
 - “检查面板”可改密度、点大小、颜色、查原图、切高斯画质、保存或恢复视图。点云默认显示全量；原始帧、时间组或原图未提供时显示未知，不推测。独立的“联动筛选”不影响相机。
 - “轨迹工作台”可选采集机位、平行偏离、环绕、探索或自定义公式；也可以逐个把当前相机加入关键帧。播放、拖动时间轴、修改时长和导入/导出 JSON 都作用在当前路径上。拖动视口会中止播放，避免镜头和人争抢。
 - 点云服务沿用[来源与筛选约定](PROVENANCE.md)。高斯输入使用导出目录的 `scene.json` 和 `preferred_model.path`；不能拿只有直流颜色（DC）的预览文件冒充保留球谐系数的训练结果。
+
+## 有界平面片和三角网格
+
+输入解压后的 v3 表面包目录。工作台只解析固定的四个数据文件，不执行包中代码。`inspect` 检查清单、相机、数组头和长度，不校验整个数据文件的 SHA-256；打开视口时浏览器再检查数值、面数和索引。不要把 `inspect` 当作下载完整性校验。
+
+| 文件 | 约定 |
+|---|---|
+| `manifest.json` | `version: 3`、`units: m`、`camera: OpenCV C2W, integer pixel centres`，含 `K`、`resolution`（宽、高）、`mesh_vertices`、`mesh_faces`、`patch_count`、`queries` 和 `route_count`。世界坐标 +Z 向上。 |
+| `poses.npz` | 仅 `c2w`（N×4×4，浮点刚体矩阵）和 `frame`（N 个整数）。至多 8,192 个查询机位，非训练轨迹。 |
+| `patches.npy` | 小端 FP32、C 顺序 N×22。每片为中心、两条切向量、不透明度 logit、底色 RGB、每个世界轴的方向颜色 RGB。 |
+| `surface.ply` | 二进制小端，顶点为 float XYZ，可带 uchar RGB，三角面为 `property list uchar int vertex_indices`。裸网格按 +Z 向上显示，不假设单位或标定。 |
+
+左键拖动旋转，右键或 Shift 拖动平移，滚轮缩放。检查面板可跳到指定查询机位。轨迹工作台可以导入同一场景的 `viewer-tour/v1`，两栏同步播放、暂停和定位。没有采集轨迹的包不会把不相邻的查询照片连起来当采集路线。
+
+彩色视口按中心深度排序，绘制带透视校正的平面片，在单位圆内按 `min(sigmoid(logit),0.9995) × (1-u²-v²)²` 用预乘颜色从远到近混合；网格视口只画实际三角形，有 RGB 显示顶点色，否则按法线作双面灰白着色。两者近裁均为 0.06 场景单位。颜色视口不等于给网格贴了纹理。表面视口的单个网格或面片文件不能超过 512 MiB；颜色视口需要浮点颜色缓冲。可在 `state` 的 `sides.<side>.renderer.device` 查看实际设备和混合精度。浏览器光栅覆盖、数值精度和合成顺序与离线 CUDA 实现有差异，浏览器截图不用作训练质量评分。
 
 ## AI 与人共享一个实际页面
 
@@ -44,6 +63,10 @@ python3 -m viewer snapshot --session "$S" --out /tmp/view.png
 python3 -m viewer ctl --session "$S" select --args '{"side":"right","representation":"gaussian"}'
 python3 -m viewer ctl --session "$S" sync --args '{"camera":false,"filters":true}'
 python3 -m viewer ctl --session "$S" gesture --args '{"side":"right","kind":"zoom","dy":-100}'
+# 表面包的两个视口：queryIndex 是从 0 开始的独立查询序号，不是原始帧号
+python3 -m viewer ctl --session "$S" select --args '{"side":"left","representation":"plane"}'
+python3 -m viewer ctl --session "$S" select --args '{"side":"right","representation":"mesh"}'
+python3 -m viewer ctl --session "$S" display --args '{"side":"left","queryIndex":0}'
 ```
 
 ## 数学表达式与定时关键帧
@@ -100,6 +123,8 @@ node --test viewer/studio/tests/test_*.mjs viewer/tests/test_*.mjs
 ```bash
 npm install --prefix viewer/tools
 node viewer/studio/tests/check_studio.cjs --scene /path/to/export --out /tmp/studio-test
+# v3 表面包、同一坐标系的轨迹文件、尚不存在的输出目录
+node viewer/studio/tests/check_surface.cjs /path/to/unpacked-surface /path/to/tour.json /tmp/surface-test
 ```
 
 有头验收启动自己的本机服务和浏览器，用实际鼠标及 CLI 交叉检查同一页面、左右机位、筛选、截图、路径和人工接管。`--scene fixture` 只验证点云，不能替代真实 3DGS 验收。

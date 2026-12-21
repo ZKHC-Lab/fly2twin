@@ -11,6 +11,7 @@ to either version's conditional.
 """
 
 from dataclasses import dataclass
+from typing import Optional
 import torch
 from gsplat.strategy import DefaultStrategy
 from gsplat.strategy.ops import reset_opa
@@ -19,6 +20,30 @@ from gsplat.strategy.ops import reset_opa
 @dataclass
 class BaselineStrategy(DefaultStrategy):
     reset_at_zero: bool = False
+    max_gaussians: Optional[int] = None
+
+    @torch.no_grad()
+    def _grow_gs(self, params, optimizers, state, step):
+        """Limit additions, not the initial cloud or the number of already trained points."""
+        if self.max_gaussians is not None:
+            if self.refine_scale2d_stop_iter > 0 or self.grow_grad2d < 0:
+                raise ValueError('A Gaussian budget requires gradient-only growth with a non-negative threshold')
+            n = len(params['means'])
+            free = self.max_gaussians - n
+            if free <= 0:
+                return 0, 0
+            if free < n:
+                # A duplicate and a binary split each add one net point. The two masks are disjoint.
+                # The parent still applies its threshold and updates all parameters and Adam moments.
+                grad = state['grad2d']
+                score = grad / state['count'].clamp_min(1)
+                if (score > self.grow_grad2d).sum().item() > free:
+                    eligible = score.masked_fill(~(score > self.grow_grad2d), -torch.inf)
+                    selected = torch.topk(eligible, free, sorted=False).indices
+                    keep = torch.zeros_like(score, dtype=torch.bool)
+                    keep[selected] = True
+                    grad.masked_fill_(~keep, 0.)  # reset by step_post_backward immediately after refinement
+        return super()._grow_gs(params, optimizers, state, step)
 
     def step_post_backward(self, params, optimizers, state, step, info, packed=False):
         if step >= self.refine_stop_iter:

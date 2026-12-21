@@ -159,6 +159,29 @@ class InitMaskAndRangeTest(unittest.TestCase):
             self.assertEqual(bool(keep.any()), inside)
             self.assertTrue(free.any())
 
+    def test_odd_grid_and_lazy_depth_reads(self):
+        # A live session reads one frame at a time from disk. The last source pixel
+        # on this odd grid projects onto an odd column of the full neighbour image.
+        poses = np.tile(np.eye(4), (2, 1, 1))
+        poses[1, 0, 3] = .25
+        K = np.tile([[8., 0., 4.], [0., 8., 3.], [0., 0., 1.]], (2, 1, 1))
+        arrays = np.full((2, 7, 9), 2., np.float32)
+        arrays[1, :, ::2] = 8.
+        good = np.ones_like(arrays, bool)
+        reads = []
+
+        class Lazy:
+            def __getitem__(self, index):
+                reads.append(index)
+                return arrays[index]
+
+        xyz, keep = frame_points(0, poses, K, Lazy(), good, [[1], [0]])
+        self.assertEqual(reads, [0, 1])
+        self.assertEqual(keep.shape, (4, 5))
+        self.assertTrue(keep[:, 1:].all())
+        self.assertFalse(keep[:, 0].any())
+        np.testing.assert_array_equal(xyz[-1], [1., .75, 2.])
+
     def test_init_cloud_keeps_a_far_plane(self):
         import os
         import tempfile

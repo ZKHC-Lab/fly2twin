@@ -19,12 +19,23 @@ def test_distances_quantiles_thresholds_layers(tmp_path):
     assert result['p50'] == float(np.median(d))
     assert result['p90'] == float(np.percentile(d, 90))
     assert result['within_distance_fraction'] == {'0.05': 0.2, '0.1': 0.4, '0.2': 0.6}
+    assert result['completeness'] == result['within_distance_fraction']
     assert [a['n'] for a in result['height_layers']] == [1] * 5
     assert [a['p50'] for a in result['height_layers']] == d.tolist()
     path = tmp_path / 'ref.npz'
     np.savez_compressed(path, points=ref)
     assert lidar.distances(p, path) == result
     assert lidar.distances(p[:1], ref)['height_layers'][1]['p50'] is None
+
+
+def test_completeness_penalizes_deleting_valid_points_and_uses_all_reference_points():
+    ref = np.array([[0., 0., 0.], [1., 0., 0.], [2., 0., 0.]])
+    r = lidar.distances(ref[:1], ref)
+    assert r['within_distance_fraction']['0.05'] == 1.
+    assert r['completeness']['0.05'] == pytest.approx(1/3)
+    assert r['f_score']['0.05'] == pytest.approx(.5)
+    assert lidar.distances(ref, ref[:1])['f_score'] == pytest.approx(r['f_score'])
+    assert lidar.distances(ref+10., ref)['f_score'] == {'0.05': 0., '0.1': 0., '0.2': 0.}
 
 
 @pytest.mark.parametrize('bad', [np.empty((0, 3)), [[np.nan, 0, 0]], [[1, 2]]])
@@ -99,6 +110,39 @@ def test_cli_ply(tmp_path, monkeypatch):
     )
     main()
     assert json.loads(out.read_text())['p90'] == 0
+
+
+@pytest.mark.parametrize('race', [False, True])
+def test_distance_never_truncates_an_existing_file(tmp_path, monkeypatch, capsys, race):
+    from recon.cli import main
+
+    ref, out = tmp_path / 'ref.npz', tmp_path / 'result.json'
+    ref.write_bytes(b'reference')
+    if not race:
+        out.hardlink_to(ref)
+
+    def distances(*args):
+        assert race, 'should have rejected the existing output before reading the points'
+        out.symlink_to(ref)
+        return {'p90': 1}
+
+    monkeypatch.setattr(lidar, 'distances', distances)
+    argv = ['recon', 'lidar-distance', '--cloud', 'cloud.ply', '--reference', str(ref), '--out', str(out)]
+    monkeypatch.setattr(sys, 'argv', argv)
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2 and str(out) in capsys.readouterr().err
+    assert ref.read_bytes() == b'reference'
+
+
+@pytest.mark.parametrize('name', ['ref.npz', 'ref.json'])
+def test_reference_checks_both_outputs_before_reading_bag(tmp_path, monkeypatch, name):
+    monkeypatch.setitem(sys.modules, 'rosbags.rosbag1', None)
+    (tmp_path / name).write_bytes(b'original')
+    with pytest.raises(ValueError, match=name):
+        lidar.build_reference(tmp_path / 'input.bag', tmp_path / 'ref.npz')
+    assert list(tmp_path.iterdir()) == [tmp_path / name]
+    assert (tmp_path / name).read_bytes() == b'original'
 
 
 def test_build_reference_synthetic_messages(tmp_path, monkeypatch):

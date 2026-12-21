@@ -3,20 +3,33 @@ from pathlib import Path
 
 import numpy as np
 from .ply import write_ply, point_vertices
-from .common import dump
+from .common import dump, load_json
 from .presentation import PREVIEW_WARNING, UnreadableImage, camera_records, capture_corridor, image_detail, opening_view, require_full_sh_model
 
 
-def scene_up(root):
-    """Source-world up direction: for image-only scenes the fitted floor normal (scale from an assumed camera
-    height) or the direction the image x axes turn about (scale from an assumed speed), from pose/report.json
-    scale_assumption; otherwise +Z."""
-    import json
+def unit_world_up(value):
+    """Validate a JSON world_up vector before using it as a direction."""
+    if not isinstance(value, list) or len(value) != 3 or not all(type(x) in (int, float) for x in value):
+        raise ValueError('world_up must be an array of three numbers')
+    up = np.asarray(value, float)
+    if not np.isfinite(up).all() or not up.any():
+        raise ValueError('world_up must be finite and nonzero')
+    up /= np.max(np.abs(up))  # avoid over/underflow for non-unit vectors
+    return up / np.linalg.norm(up)
 
-    report = Path(root) / 'pose/report.json'
-    fit = json.loads(report.read_text()).get('scale_assumption', {}) if report.exists() else {}
-    n = np.asarray(fit.get('plane_normal', fit.get('up_direction', [0, 0, 1])), float)
-    return (n / np.linalg.norm(n)).tolist()
+
+def _scene_frame(root):
+    path = Path(root) / 'pose/report.json'
+    report = load_json(path) if path.exists() else {}
+    fit = report.get('scale_assumption', {})
+    up = fit.get('plane_normal', fit.get('up_direction', [0, 0, 1]))
+    provenance = {key: report[key] for key in ('scale_assumption', 'up_uncertain') if key in report}
+    return unit_world_up(up).tolist(), provenance
+
+
+def scene_up(root):
+    """Source-world up from the fitted floor or pose up estimate, otherwise +Z."""
+    return _scene_frame(root)[0]
 
 
 def scene_bounds(points, lo=0.5, hi=99.5):
@@ -35,13 +48,13 @@ def export_scene(root, out, data, reference_drone=False, name=None, subtitle=Non
     # Do not silently reorient a full-SH model: its angular color basis also needs rotation.
     if not np.allclose(data['manifest'].get('world_up', [0, 0, 1]), [0, 0, 1]):
         raise ValueError('Export requires a declared Z-up source world; align the whole scene before training')
+    up, provenance = _scene_frame(root)
+    z_up = bool(np.allclose(up, [0, 0, 1]))
     cameras = camera_records(data)
     corridor = capture_corridor(data)
     with np.load(root / 'fuse/initial.npz', allow_pickle=False) as z:
         write_ply(out / 'cloud.ply', point_vertices(z['points'], z['colors']))
         bounds = scene_bounds(z['points'])
-    up = scene_up(root)
-    z_up = bool(np.allclose(up, [0, 0, 1]))
     checkpoint = torch.load(root / 'train/final.pt', map_location='cpu', weights_only=False)
     splats = {k: v.detach().numpy() for k, v in checkpoint['splats'].items()}
     meters = data['meters_per_unit']
@@ -110,6 +123,7 @@ def export_scene(root, out, data, reference_drone=False, name=None, subtitle=Non
         dict(
             schema_version=2,
             units='arbitrary' if data.get('arbitrary_scale', False) else 'meters',
+            **provenance,
             coordinate_system=('Z-up' if z_up else 'world_up (not Z)')
             + ', right-handed world; optical camera right/down/forward; c2w maps camera into world',
             world_up=up,
@@ -122,7 +136,7 @@ def export_scene(root, out, data, reference_drone=False, name=None, subtitle=Non
                 quaternion_order='wxyz',
                 gravity_alignment=(
                     'Not inferred from images; Z-up is an input/display convention'
-                    if z_up
+                    if 'scale_assumption' not in provenance
                     else 'Estimated from the images (pose/report.json scale_assumption: floor-plane normal, gravity seen in the images, or the direction the image x axes turn about); viewers rotate world_up onto their vertical'
                 ),
                 basis_change='Transform positions, Gaussian orientations and cameras together with a proper rigid transform',

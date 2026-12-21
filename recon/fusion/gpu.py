@@ -18,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
-from recon_core.fusion import DEPTH_RANGE_M, SUPPORT_LOG_RATIO, frame_image
+from recon_core.fusion import DEPTH_RANGE_M, STRIDE, SUPPORT_LOG_RATIO, frame_image
 
 
 class FramePoints:
@@ -54,14 +54,15 @@ class FramePoints:
         torch = self.torch
         f64 = dict(dtype=torch.float64, device=self.device)
         depth_raw = self.frame(depth, i)
+        H, W = depth_raw.shape
+        depth_raw = depth_raw[::STRIDE, ::STRIDE]
         depth_i = depth_raw.double()
-        H, W = depth_i.shape
-        v, u = torch.meshgrid(torch.arange(H, **f64), torch.arange(W, **f64), indexing='ij')
+        v, u = torch.meshgrid(torch.arange(0, H, STRIDE, **f64), torch.arange(0, W, STRIDE, **f64), indexing='ij')
         fx, fy, cx, cy = (float(K[i, a, b]) for a, b in ((0, 0), (1, 1), (0, 2), (1, 2)))
         ray = torch.stack([(u - cx) / fx, (v - cy) / fy, torch.ones_like(u)], -1)
         Ri, ti = (torch.as_tensor(poses[i, :3, :3], **f64), torch.as_tensor(poses[i, :3, 3], **f64))
         world = (ray * depth_i[..., None]).reshape(-1, 3) @ Ri.T + ti
-        support = torch.zeros(H * W, dtype=torch.int16, device=self.device)
+        support = torch.zeros(len(world), dtype=torch.int16, device=self.device)
         seen = torch.zeros_like(support)
         for j in neighbors[i]:
             depth_j = self.frame(depth, j)
@@ -69,23 +70,21 @@ class FramePoints:
             xyz = (world - tj) @ Rj
             z = xyz[:, 2]
             front = z > 0.1
-            uu = torch.full((H * W,), -1, dtype=torch.int64, device=self.device)
-            vv = torch.full_like(uu, -1)
             fx, fy, cx, cy = (float(K[j, a, b]) for a, b in ((0, 0), (1, 1), (0, 2), (1, 2)))
-            uu[front] = torch.round(fx * xyz[front, 0] / z[front] + cx).long()
-            vv[front] = torch.round(fy * xyz[front, 1] / z[front] + cy).long()
+            safe_z = z.clamp_min(0.1)
+            uu = torch.round(fx * xyz[:, 0] / safe_z + cx).long()
+            vv = torch.round(fy * xyz[:, 1] / safe_z + cy).long()
             inside = front & (uu >= 0) & (uu < W) & (vv >= 0) & (vv < H)
-            observed = torch.full((H * W,), float('nan'), **f64)
-            observed[inside] = depth_j[vv[inside], uu[inside]].double()
+            # Keep the gather shape fixed. Clamped out-of-image reads are excluded by inside below.
+            observed = depth_j[vv.clamp(0, H - 1), uu.clamp(0, W - 1)].double()
             seen += inside
             ratio = torch.clamp(observed, min=1e-6) / torch.clamp(z, min=1e-6)
             support += inside & (torch.abs(torch.log(ratio)) < SUPPORT_LOG_RATIO)
-        mask = self.frame(good, i) & (support.reshape(H, W) >= torch.clamp(seen.reshape(H, W), min=1).clamp(max=2))
+        keep = self.frame(good, i)[::STRIDE, ::STRIDE] & (support >= seen.clamp(1, 2)).reshape(depth_i.shape)
         if depth_range is not None:
             # In the depth's own dtype: NumPy (1.x) compares a float32 array with the float32 nearest to the bound.
-            mask &= (depth_raw > depth_range[0]) & (depth_raw < depth_range[1])
-        keep = mask[::2, ::2]
-        return world.reshape(H, W, 3)[::2, ::2][keep].cpu().numpy(), keep.cpu().numpy()
+            keep &= (depth_raw > depth_range[0]) & (depth_raw < depth_range[1])
+        return world[keep.reshape(-1)].cpu().numpy(), keep.cpu().numpy()
 
 
 class ImageReader:

@@ -6,7 +6,7 @@ import shutil
 import numpy as np
 import pytest
 
-from recon.io.common import dump
+from recon.io.common import digest, dump
 from recon.poses.metric import camera_height_scale
 
 
@@ -200,9 +200,9 @@ def test_phone_only_train_eval_input_assembly(tmp_path, monkeypatch):
 
     n = 16
     root = tmp_path / 'run'
-    for stage in ('prepare', 'pose', 'depth', 'fuse'):
+    prerequisites = ('prepare', 'pose', 'depth', 'fuse')
+    for stage in prerequisites:
         (root / stage).mkdir(parents=True)
-        dump(root / stage / 'complete.json', dict(outputs={}))
     poses = np.tile(np.eye(4), (n, 1, 1))
     poses[:, 0, 3] = np.linspace(-1, 1, n)
     K = np.tile(np.array([[20.0, 0, 10], [0, 20, 5], [0, 0, 1]]), (n, 1, 1))
@@ -231,6 +231,9 @@ def test_phone_only_train_eval_input_assembly(tmp_path, monkeypatch):
     np.savez(root / 'fuse/initial.npz', points=cloud, colors=np.full_like(cloud, 0.5))
     start = np.concatenate([cloud, cloud + [0, 0, 6]]).astype(np.float32)
     np.savez(root / 'fuse/gaussian_init.npz', points=start, colors=np.full_like(start, 0.25))
+    for stage in prerequisites:
+        outputs = {p.name: digest(p) for p in (root / stage).iterdir()}
+        dump(root / stage / 'complete.json', dict(fingerprint='run', outputs=outputs))
     cfg = dict(
         protocol='phone',
         manifest=str(tmp_path / 'manifest.json'),

@@ -59,6 +59,9 @@ KEYS = _keys(
         'units',
         'position_sigma_m',
         'rotation_sigma_deg',
+        'ba_chunk_frames',
+        'ba_chunk_overlap',
+        'ba_chunk_by',
         'xfeat_source',
         'xfeat_weights',
         'batch_size',
@@ -68,7 +71,7 @@ KEYS = _keys(
     keyframes=_keys('enabled', 'translation_m', 'rotation_deg', 'max_gap_s', 'trim_static'),
     split=_keys('mode', 'exclude_blur'),
     depth=_keys('weights', 'cache', 'omega_source', 'resolution', 'first_window', 'new_frames', 'overlap'),
-    fusion=_keys('max_points', 'init_max_points', 'revisit', 'gpu'),
+    fusion=_keys('max_points', 'init_max_points', 'revisit', 'gpu', 'scale_mode'),
     train=_keys(
         'seed',
         'resolution',
@@ -90,9 +93,10 @@ KEYS = _keys(
         'loader_workers',
         'gpu_cache_gb',
         'init_cloud',
+        'max_gaussians',
         'checkpoint_every',
     ),
-    eval=_keys('alignment_steps', 'aligned_width', 'omega_dir'),
+    eval=_keys('alignment_steps', 'aligned_width', 'omega_dir', 'route_manifest'),
     export=_keys('reference_drone', 'name', 'subtitle'),
 )
 
@@ -119,10 +123,23 @@ def unknown_keys(cfg, allowed=KEYS, prefix=''):
     return errors
 
 
+def window_errors(depth):
+    errors = []
+    for key in ('first_window', 'new_frames', 'overlap'):
+        if key not in depth:
+            continue
+        value = depth[key]
+        minimum = 0 if key == 'overlap' else 1
+        if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+            errors.append(f'depth.{key} must be an integer >= {minimum}')
+    return errors
+
+
 def validate(cfg):
     errors = unknown_keys(cfg)
     if errors:
         raise ValueError('Invalid reconstruction configuration: ' + '; '.join(errors))
+    errors.extend(window_errors(cfg.get('depth', {})))
     pose = cfg.get('pose', {})
     if sum(bool(cfg.get(k)) for k in ('manifest', 'video', 'delivery')) != 1:
         errors.append('provide exactly one of manifest, video or delivery')
@@ -130,7 +147,19 @@ def validate(cfg):
         errors.append('output is required')
     if cfg.get('protocol', 'drone') not in ('drone', 'phone'):
         errors.append('protocol must be drone or phone')
+    steps = cfg.get('eval', {}).get('alignment_steps', 200)
+    if isinstance(steps, bool) or not isinstance(steps, int) or steps < 0:
+        errors.append('eval.alignment_steps must be a non-negative integer (0 disables fitting)')
     provider = pose.get('provider', 'external' if cfg.get('cameras') or cfg.get('body_poses') else 'colmap')
+    route = cfg.get('eval', {}).get('route_manifest')
+    if route is not None:
+        if not isinstance(route, str) or not route.strip():
+            errors.append('eval.route_manifest must be a nonempty path')
+        if (not cfg.get('manifest') or cfg.get('protocol', 'drone') != 'drone'
+                or pose.get('provider') != 'external' or pose.get('units', 'meters') != 'meters'):
+            errors.append('eval.route_manifest requires drone protocol, manifest input and explicit metric external poses')
+        if cfg.get('depth', {}).get('cache'):
+            errors.append('eval.route_manifest needs fresh depth; a cache may have seen the evaluation images')
     if provider not in ('external', 'colmap', 'vggt'):
         errors.append('pose.provider must be external, colmap or vggt')
     if pose.get('refine', 'none') not in ('none', 'ba'):
@@ -151,10 +180,20 @@ def validate(cfg):
     turn = pose.get('rotation_sigma_deg')
     if turn is not None and (isinstance(turn, bool) or not isinstance(turn, (float, int)) or turn <= 0):
         errors.append('pose.rotation_sigma_deg must be positive (omit it to leave rotations free)')
+    size, overlap = pose.get('ba_chunk_frames'), pose.get('ba_chunk_overlap')
+    whole = lambda v: isinstance(v, int) and not isinstance(v, bool) and v > 0
+    if size is not None and not whole(size):
+        errors.append('pose.ba_chunk_frames must be a positive whole number (omit it to solve all frames in one BA)')
+    if overlap is not None and not (whole(overlap) and whole(size) and size >= 2 * overlap + 2):
+        errors.append('pose.ba_chunk_overlap must be a positive whole number with pose.ba_chunk_frames at least 2 * overlap + 2')
+    if pose.get('ba_chunk_by', 'graph') not in ('time', 'graph'):
+        errors.append('pose.ba_chunk_by must be time or graph')
     if cfg.get('train', {}).get('depth_loss', 'log') not in ('log', 'pearson'):
         errors.append('train.depth_loss must be log or pearson')
     if not isinstance(cfg.get('fusion', {}).get('gpu', True), bool):
         errors.append('fusion.gpu must be true or false')
+    if cfg.get('fusion', {}).get('scale_mode', 'window') not in ('window', 'frame'):
+        errors.append('fusion.scale_mode must be window or frame')
     cache = cfg.get('train', {}).get('gpu_cache_gb')
     if cache is not None and (isinstance(cache, bool) or not isinstance(cache, (int, float)) or not 0 <= cache < float('inf')):
         errors.append('train.gpu_cache_gb must be a finite number of GB, at least 0 (unset: 40% of the card less 4 GB)')
@@ -163,6 +202,9 @@ def validate(cfg):
         errors.append('train.checkpoint_every must be a whole number of steps (0: no checkpoints)')
     if cfg.get('train', {}).get('init_cloud', 'footprint') not in ('footprint', 'delivered'):
         errors.append('train.init_cloud must be footprint or delivered')
+    budget = cfg.get('train', {}).get('max_gaussians')
+    if budget is not None and (not whole(budget) or budget < 4):
+        errors.append('train.max_gaussians must be an integer >= 4 or omitted for unrestricted growth')
     speed = pose.get('metric', {}).get('speed_mps')
     if speed is not None and (isinstance(speed, bool) or not isinstance(speed, (float, int)) or speed <= 0):
         errors.append('pose.metric.speed_mps must be positive')

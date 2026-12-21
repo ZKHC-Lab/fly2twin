@@ -26,9 +26,9 @@ def room(tilt_deg=5.0, lift=0.4):
     return (points @ rotation.T + [0, 0, lift]).astype(np.float32)
 
 
-def export(tmp_path, points):
+def export(tmp_path, points, **metadata):
     write_ply(tmp_path / 'cloud.ply', point_vertices(points, np.full(points.shape, 0.5)))
-    (tmp_path / 'scene.json').write_text(json.dumps(dict(units='meters', cloud='cloud.ply')))
+    (tmp_path / 'scene.json').write_text(json.dumps(dict(units='meters', cloud='cloud.ply', **metadata)))
     return tmp_path
 
 
@@ -44,6 +44,53 @@ def test_prepare_levels_floor_and_closes_ceiling(tmp_path):
     cells = np.floor(ceiling[:, :2].astype(float) / 0.1).astype(int)
     assert not set(map(tuple, high)) & set(map(tuple, cells))
     assert json.loads(str(scene['info']))['rotated']
+
+
+@pytest.mark.parametrize(
+    'axis,angle,tilt,nested', [('x', -90, 0, False), ('x', 180, 0, True), ('y', 115, 5, False)]
+)
+def test_prepare_aligns_export_up_before_levelling(tmp_path, axis, angle, tilt, nested):
+    from scipy.spatial.transform import Rotation
+
+    rotation = Rotation.from_euler(axis, angle, degrees=True).as_matrix().round(14)
+    up = (2 * rotation[:, 2]).tolist()  # valid even when not normalized
+    points = (room(tilt) @ rotation.T).astype(np.float32)
+    metadata = {'coordinates': {'world_up': up}} if nested else {'world_up': up}
+    scene = S.prepare(export(tmp_path, points, **metadata), ceiling_z=2.5)
+    observed = scene['points'][: len(points)]
+    assert np.abs(observed[: 161 * 81, 2]).max() < 0.005
+    assert observed[:, 2].max() == pytest.approx(3, abs=0.005)
+    transform, back = scene['world_from_export'], scene['export_from_world']
+    R = transform[:3, :3]
+    assert np.linalg.det(R) == pytest.approx(1)
+    np.testing.assert_allclose(R.T @ R, np.eye(3), atol=1e-12)
+    np.testing.assert_allclose((R @ up)[2] / np.linalg.norm(up), np.cos(np.deg2rad(tilt)), atol=1e-4)
+    np.testing.assert_allclose(points @ R.T + transform[:3, 3], observed, atol=2e-6)
+    np.testing.assert_allclose(observed @ back[:3, :3].T + back[:3, 3], points, atol=2e-6)
+
+
+@pytest.mark.parametrize('up', [None, [0, 1], [[0, 1, 0]], [0, 0, 0], [0, np.nan, 1], [0, 1, np.inf], [0, True, 0]])
+def test_prepare_rejects_invalid_world_up_before_loading_cloud(tmp_path, up):
+    (tmp_path / 'scene.json').write_text(json.dumps({'units': 'meters', 'world_up': up}))
+    with pytest.raises(ValueError, match='world_up'):
+        S.prepare(tmp_path)
+
+
+@pytest.mark.parametrize(
+    'metadata,reason',
+    [
+        ({'scale_assumption': {'measured': False, 'assumed_median_speed_mps': 1}}, 'scale_assumption'),
+        ({'scale_assumption': {'assumed_median_camera_height_m': 1.4}}, 'scale_assumption'),
+        ({'scale_assumption': {'measured': True, 'up_uncertain': True}}, 'up_uncertain'),
+        ({'up_uncertain': True}, 'up_uncertain'),
+        ({'coordinates': None}, 'coordinates'),
+        ({'scale_assumption': False}, 'scale_assumption'),
+    ],
+)
+def test_prepare_rejects_unreliable_metadata_before_loading_cloud(tmp_path, metadata, reason):
+    (tmp_path / 'scene.json').write_text(json.dumps(dict(units='meters', **metadata)))
+    with pytest.raises(ValueError, match=reason):
+        S.prepare(tmp_path)
 
 
 def test_pairs_respect_clearance_and_blocking(tmp_path):

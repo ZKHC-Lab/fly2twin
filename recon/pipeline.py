@@ -8,7 +8,7 @@ import json
 import time
 import numpy as np
 from .io.common import load_json, load_manifest, stage_file, stage_manifest, dump, digest, image_loader
-from .geometry.transforms import resize_K, normalization, robust_normalization
+from .geometry.transforms import resize_K, normalization, robust_normalization, validate_c2w
 
 STAGES = ('prepare', 'pose', 'depth', 'fuse', 'train', 'eval', 'export')
 
@@ -54,9 +54,25 @@ def source_digest(path):
 
 def fingerprint(cfg):
     h = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode())
+    route = cfg.get('eval', {}).get('route_manifest')
+    inputs = set()
     for path in file_inputs(cfg):
         h.update(str(path).encode())
-        h.update(digest(path).encode())
+        sha = digest(path)
+        h.update(sha.encode())
+        if route:
+            inputs.add(sha)
+    if route:
+        # Include evaluation inputs in cache invalidation, but never append them to reconstruction frames.
+        from .evaluation.route import load_route
+
+        manifest = load_route(route)
+        h.update(digest(route).encode())
+        for row in manifest['frames']:
+            sha = digest(row['path'])
+            if sha in inputs:
+                raise ValueError('Route images overlap reconstruction inputs: ' + row['path'])
+            h.update(sha.encode())
     # Cache also invalidates when installed numerical code changes.
     for path in sorted(Path(__file__).parent.rglob('*.py')):
         h.update(path.relative_to(Path(__file__).parent).as_posix().encode())
@@ -138,17 +154,9 @@ def prepare(cfg, out):
         elif all('c2w' in r for r in rows):
             poses = np.array([r['c2w'] for r in rows], float)
     if poses is not None:
-        if (
-            poses.shape != (len(ids), 4, 4)
-            or not np.isfinite(poses).all()
-            or not np.allclose(poses[:, 3], [0, 0, 0, 1], atol=1e-7)
-        ):
-            raise ValueError('Invalid homogeneous c2w')
-        R = poses[:, :3, :3]
-        if not np.allclose(R.transpose(0, 2, 1) @ R, np.eye(3), atol=1e-5) or not np.allclose(
-            np.linalg.det(R), 1, atol=1e-5
-        ):
-            raise ValueError('c2w rotations must be proper rotations')
+        validate_c2w(poses, len(ids))
+    elif cfg.get('eval', {}).get('route_manifest'):
+        raise ValueError('eval.route_manifest requires known external poses for the reconstruction')
     # Blur reference is the candidate sequence, before motion-keyframe thinning.
     from .keyframes.selection import blur_mask
     import cv2
@@ -358,22 +366,37 @@ def fuse(cfg, out, root):
     if not 4 <= cap <= 1000000:
         raise ValueError('Initialization cap must be 4..1000000')
     Kd, depth_train, good_train = resize_K(K[train], width, height, sw, sh), depths[train], good[train]
-    extra, revisit = {}, None
-    if cfg.get('fusion', {}).get('revisit', False):
-        # Surfaces seen again by other windows: one more scale factor per frame (recon_core.revisit); the cache keeps the corrected depth.
-        from recon_core.revisit import frame_log_scale_corrections
-
+    fusion = cfg.get('fusion', {})
+    frame_mode = fusion.get('scale_mode', 'window') == 'frame'
+    revisit = fusion.get('revisit', False)
+    extra, diagnostics = {}, {}
+    if frame_mode or revisit:
         owner = np.full(len(ids), -1)
         for k, win in enumerate(retained):
             owner[np.searchsorted(ids, win['new'])] = k
-        corrections, revisit = frame_log_scale_corrections(poses[train], Kd, depth_train, good_train, owner[train])
+        owner = owner[train]
+    del retained
+    if frame_mode:
+        from .fusion.cloud import frame_scale_factors
+
+        factor, diagnostics['frame_scale_fit'] = frame_scale_factors(
+            train_ids, poses[train], Kd, depth_train, owner, scales, trajectory, edges
+        )
+        depth_train *= factor[:, None, None].astype(np.float32)
+        frame_scales[train] *= factor
+        extra['frame_scale_factor'] = factor
+    if revisit:
+        # Keep this last multiplier separate: lidar-landing can undo just the revisit correction.
+        from recon_core.revisit import frame_log_scale_corrections
+
+        corrections, diagnostics['revisit'] = frame_log_scale_corrections(poses[train], Kd, depth_train, good_train, owner)
         factor = np.exp(corrections)
         depth_train *= factor[:, None, None].astype(np.float32)
-        for row, d, f in zip(train, depth_train, factor):
-            depths[row] = d
-            frame_scales[row] *= f
+        frame_scales[train] *= factor
+        extra['revisit_log_scale'] = corrections
+    if frame_mode or revisit:
+        depths[train] = depth_train
         depths.flush()
-        extra = dict(revisit_log_scale=corrections)
     # fusion.gpu (on by default): the multiview check on the GPU, frames decoded once in threads (recon/fusion/gpu.py)
     start_cap = int(cfg.get('fusion', {}).get('init_max_points', cap))
     if not 4 <= start_cap <= 5000000:
@@ -413,7 +436,7 @@ def fuse(cfg, out, root):
             window_scales=scales.tolist(),
             trajectory=trajectory,
             edges=edges,
-            **({} if revisit is None else dict(revisit=revisit)),
+            **diagnostics,
         ),
     )
 
@@ -544,6 +567,11 @@ def evaluate(cfg, out, root):
     data, image = gpu_data(cfg, root)
     ck = torch.load(root / 'train/final.pt', map_location='cpu', weights_only=False)
     score(cfg, root, out, data, ck, image)
+    route = cfg.get('eval', {}).get('route_manifest')
+    if route:
+        from .evaluation.route import score_route
+
+        score_route(route, out / 'route', data, ck)
 
 
 def export(cfg, out, root):
@@ -597,14 +625,57 @@ def timings(path):
     return out
 
 
-def run(cfg, through='export', only=None):
+def _verify_cached(out, key):
+    """Verify a completed stage without opening SQLite databases or modifying the run."""
+    error = f'Cached {out.name} artifact changed; choose a fresh output directory'
+    try:
+        record = load_json(out / 'complete.json')
+    except ValueError as exc:
+        raise RuntimeError(error) from exc
+    if not isinstance(record, dict) or record.get('fingerprint') != key:
+        raise RuntimeError(f'Cached {out.name} fingerprint mismatch; choose a fresh output directory')
+    outputs = record.get('outputs')
+    if not isinstance(outputs, dict) or not outputs:
+        raise RuntimeError(error)
+    if out.name == 'pose':
+        # stage_file prefers these optional replacements to the recorded prepare files.
+        for name in ('manifest.json', 'selection.json', 'subsets.json'):
+            if name not in outputs and stage_file(out.parent, name).parent == out:
+                raise RuntimeError(f'{error} (unrecorded {name})')
+    # A database whose WAL holds writes is not the recorded one, whatever its main file says.
+    for name in outputs:
+        if name.endswith('.db') and wal_size(out / (name + '-wal')):
+            raise RuntimeError(f'{error} (nonempty {name}-wal)')
+    for name, sha in outputs.items():
+        path = out / name
+        if not path.is_file() or digest(path) != sha:
+            raise RuntimeError(f'{error} ({name})')
+
+
+def run(cfg, through='export', only=None, progress=None):
+    """Run the stages (all up to `through`, or `only` one) and return the run folder. `progress`, when given, is
+    called with one dict per event: {'event': 'run', 'run', 'stages'} once the run folder is known, then for every
+    stage {'event': 'stage', 'stage', 'index', 'count', 'state'} with state cached, running or resuming, and
+    state done with its 'seconds'. This is the event stream of `recon run --events` (SCENE_PACKAGE.md)."""
     from .config import validate
 
     validate(cfg)
     key = fingerprint(cfg)
     root = Path(cfg['output']) / key
+    if only:
+        for stage in STAGES[:STAGES.index(only)]:
+            if not (root / stage / 'complete.json').is_file():
+                raise RuntimeError(f'Run prerequisite stage {stage} first')
+            _verify_cached(root / stage, key)
     root.mkdir(parents=True, exist_ok=True)
     dump(Path(cfg['output']) / 'latest.json', dict(root=str(root.resolve()), fingerprint=key))
+    planned = [only] if only else list(STAGES[: STAGES.index(through) + 1])
+    note = progress or (lambda record: None)
+    note(dict(event='run', run=str(root.resolve()), stages=planned))
+
+    def step(stage, state, **extra):
+        note(dict(event='stage', stage=stage, index=planned.index(stage) + 1, count=len(planned), state=state, **extra))
+
     functions = dict(
         prepare=lambda c, o, r: prepare(c, o),
         pose=pose,
@@ -614,28 +685,22 @@ def run(cfg, through='export', only=None):
         eval=evaluate,
         export=export,
     )
-    for stage in STAGES:
-        if only and stage != only:
-            if STAGES.index(stage) < STAGES.index(only) and not (root / stage / 'complete.json').is_file():
-                raise RuntimeError(f'Run prerequisite stage {stage} first')
-            continue
+    for stage in (only,) if only else STAGES:
         out = root / stage
         marker = out / 'complete.json'
         if marker.exists():
-            record = load_json(marker)
-            # A database whose WAL holds writes is not the recorded one, whatever its main file says.
-            written = [p for p in record['outputs'] if p.endswith('.db') and wal_size(out / (p + '-wal'))]
-            if not written and all((out / p).is_file() and digest(out / p) == sha for p, sha in record['outputs'].items()):
-                print(f'{stage}: cached', flush=True)
-                if stage == through or only:
-                    break
-                continue
-            raise RuntimeError(f'Cached {stage} artifact changed; choose a fresh output directory')
+            _verify_cached(out, key)
+            print(f'{stage}: cached', flush=True)
+            step(stage, 'cached')
+            if stage == through:
+                break
+            continue
         resume = stage == 'train' and (out / 'checkpoint.pt').is_file()
         if out.exists() and any(out.iterdir()) and not resume:
             raise RuntimeError(f'Incomplete stage {stage} at {out}; inspect it and choose a fresh output directory')
         out.mkdir(exist_ok=True)
         print(f'{stage}: {"resuming from its checkpoint" if resume else "running"}', flush=True)
+        step(stage, 'resuming' if resume else 'running')
         start = time.perf_counter()
         functions[stage](cfg, out, root)
         seconds = round(time.perf_counter() - start, 1)
@@ -649,6 +714,7 @@ def run(cfg, through='export', only=None):
         outputs = {str(p.relative_to(out)): digest(p) for p in sorted(out.rglob('*')) if p.is_file() and not transient(p)}
         dump(marker, dict(fingerprint=key, outputs=outputs, seconds=seconds))
         print(f'{stage}: done in {seconds:.0f} s', flush=True)
-        if stage == through or only:
+        step(stage, 'done', seconds=seconds)
+        if stage == through:
             break
     return root

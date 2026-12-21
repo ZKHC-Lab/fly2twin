@@ -11,7 +11,7 @@ BASE = dict(manifest='frames.json', output='out')
     [
         (dict(colour=1), r'unknown key colour \(the top level allows manifest, video'),
         (dict(train=dict(stepz=10)), r'unknown key train\.stepz \(train allows seed, resolution'),
-        (dict(fusion=dict(revist=True)), r'unknown key fusion\.revist \(fusion allows max_points, init_max_points, revisit, gpu\)'),
+        (dict(fusion=dict(revist=True)), r'unknown key fusion\.revist \(fusion allows max_points, init_max_points, revisit, gpu, scale_mode\)'),
         (
             dict(pose=dict(metric=dict(height_m=1.4))),
             r'unknown key pose\.metric\.height_m \(pose\.metric allows camera_height_m, speed_mps, up_from\)',
@@ -33,6 +33,26 @@ def test_known_keys_pass():
             pose=dict(provider='colmap', metric=dict(camera_height_m=1.4)),
         )
     )
+
+
+@pytest.mark.parametrize('key', ['first_window', 'new_frames', 'overlap'])
+@pytest.mark.parametrize('value', [-1, True, False, 1.0, '2', None])
+def test_depth_window_counts_are_integers(key, value):
+    with pytest.raises(ValueError, match=f'depth.{key}'):
+        validate(dict(BASE, depth={key: value}))
+
+
+@pytest.mark.parametrize('key', ['first_window', 'new_frames'])
+def test_depth_windows_must_advance(key):
+    with pytest.raises(ValueError, match=f'depth.{key}'):
+        validate(dict(BASE, depth={key: 0}))
+
+
+def test_depth_overlap_is_not_a_stride():
+    for overlap in [0, 10]:
+        validate(dict(BASE, depth=dict(first_window=1, new_frames=1, overlap=overlap)))
+    # Only the actual window layout can tell whether a vggt chain is broken.
+    validate(dict(BASE, pose=dict(provider='vggt', metric=dict(speed_mps=1)), depth=dict(overlap=0)))
 
 
 @pytest.mark.parametrize('path', sorted((Path(__file__).parents[1] / 'configs').glob('*.yaml')), ids=lambda p: p.name)

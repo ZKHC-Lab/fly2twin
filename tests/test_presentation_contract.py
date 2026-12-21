@@ -121,6 +121,24 @@ def test_nonmetric_corridor_does_not_claim_meters(scene_inputs):
     assert scene['coordinates']['world_up'] == [0, 0, 1] and scene['coordinates']['quaternion_order'] == 'wxyz'
 
 
+def test_export_keeps_pose_scale_and_up_diagnostics(scene_inputs):
+    root, out, data = scene_inputs
+    fit = {
+        'measured': False,
+        'assumed_median_speed_mps': 1.0,
+        'up_from': 'image x axes',
+        'up_uncertain': True,
+        'up_direction': [0, 2, 0],
+    }
+    (root / 'pose').mkdir()
+    (root / 'pose/report.json').write_text(json.dumps({'units': 'meters', 'scale_assumption': fit}))
+    export_scene(root, out, data)
+    scene = json.loads((out / 'scene.json').read_text())
+    assert scene['units'] == 'meters' and scene['scale_assumption'] == fit
+    assert scene['world_up'] == scene['coordinates']['world_up'] == [0, 1, 0]
+    np.testing.assert_array_equal(read_ply(out / 'cloud.ply')['z'], [0, 3])  # still in the export frame
+
+
 def test_coordinate_roundtrip_preserves_positions_poses_and_covariances():
     points = np.array([[1.0, 2, 3], [-2, 0, 4]])
     orientations = Rotation.from_euler('xyz', [[20, 30, 40], [-10, 50, 5]], degrees=True)

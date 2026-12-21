@@ -831,6 +831,9 @@ class CaptureSession:
         self.source_stale = False
         self.source_stale_entries = 0
         self.recovered_from_stale = False
+        # First valid RGB stamp since start or manual resume. The sampler keeps
+        # its own history across pauses for ordering and rate limiting.
+        self._segment_start: tuple[int, int] | None = None
         self._last_image_monotonic: float | None = None
         self._started_monotonic = self._monotonic()
         self._stale_remaining_sec: float | None = None
@@ -850,8 +853,8 @@ class CaptureSession:
     def resume(self) -> None:
         """恢复当前窗口采集，deadline 顺延暂停时长。
 
-        暂停是人工控制而非 source 故障：恢复时同步重置 source watchdog 的
-        "最后有效 RGB" 时钟，避免暂停时长被误判成 SOURCE_STALE。
+        暂停不是断流：重启 source watchdog，帧间隔从恢复后首个有效 RGB 算起。
+        不重置采样器，仍拒绝重复、倒退的时间戳。
         """
         with self._lock:
             if self.done.is_set() or not self.paused:
@@ -862,6 +865,7 @@ class CaptureSession:
             if remaining is not None:
                 self.deadline = self._monotonic() + remaining
             self._last_image_monotonic = self._monotonic()
+            self._segment_start = None
 
     def is_paused(self) -> bool:
         with self._lock:
@@ -912,7 +916,9 @@ class CaptureSession:
                 self.sampler.select(stamp)
             self._last_image_monotonic = self._monotonic()
             last_seen = self.sampler.last_seen
-            if last_seen is not None:
+            if self._segment_start is None:
+                self._segment_start = (stamp.sec, stamp.nsec)
+            elif last_seen is not None:
                 gap_ms = _stamp_delta_ms(last_seen, (stamp.sec, stamp.nsec))
                 if gap_ms > self.config.max_window_gap_sec * 1000.0:
                     raise CaptureStreamError(
@@ -928,7 +934,9 @@ class CaptureSession:
             if not self.sampler.select(stamp):
                 self.skipped_images += 1
                 return
-            recovered_from_stale = self.recovered_from_stale
+            # Bind the interval boundary at RGB arrival, not when interpolation
+            # finishes: an older frame may still be pending across a pause.
+            interval_start = (stamp.sec, stamp.nsec) if self.recovered_from_stale else self._segment_start
             self.recovered_from_stale = False
             pose_valid, delta_ms, gap_ms, odometry = self.odometry.associate_full(
                 stamp
@@ -949,30 +957,30 @@ class CaptureSession:
                 # stream still fails at arrival.
                 self.codec.check(message)
                 self._pending_frames.append((
-                    stamp, message, auxiliary, recovered_from_stale,
+                    stamp, message, auxiliary, interval_start,
                     self._monotonic() + self.config.pose_interpolation_wait_ms / 1000.0,
                 ))
                 self._flush_pending_frames_locked()
             else:
                 self._write_selected_frame_locked(
-                    stamp, self.codec.to_rgb_png(message), auxiliary, recovered_from_stale,
+                    stamp, self.codec.to_rgb_png(message), auxiliary, interval_start,
                     pose_valid, delta_ms, gap_ms,
                 )
         except BaseException as error:
             self.fail_locked(_capture_exception(error))
 
     def _write_selected_frame_locked(
-        self, stamp, image_bytes, auxiliary, recovered_from_stale,
+        self, stamp, image_bytes, auxiliary, interval_start,
         pose_valid, delta_ms, gap_ms,
     ):
         frame = self.writer.write_frame(
             stamp, image_bytes, pose_valid=pose_valid, pose_delta_ms=delta_ms,
             odometry_gap_ms=gap_ms, auxiliary=auxiliary,
         )
-        if self.writer.frame_count > 1 and not recovered_from_stale:
+        if self.writer.frame_count > 1:
             previous = self.writer._frames[-2].stamp
             interval_ms = _stamp_delta_ms(
-                (previous.sec, previous.nsec), (stamp.sec, stamp.nsec)
+                max((previous.sec, previous.nsec), interval_start), (stamp.sec, stamp.nsec)
             )
             allowed_ms = (
                 1000.0 * self.config.max_frame_interval_sec(self.goal.sample_fps)
@@ -993,7 +1001,7 @@ class CaptureSession:
 
     def _flush_pending_frames_locked(self):
         while self._pending_frames and not self.done.is_set():
-            stamp, message, auxiliary, recovered, deadline = self._pending_frames[0]
+            stamp, message, auxiliary, interval_start, deadline = self._pending_frames[0]
             valid, delta, gap, odometry = self.odometry.associate_interpolated(stamp)
             if not valid and self._monotonic() < deadline:
                 break
@@ -1007,7 +1015,7 @@ class CaptureSession:
             )
             self._write_selected_frame_locked(
                 stamp, self.codec.encode_png(self.codec.check(message), message.encoding),
-                auxiliary, recovered, valid, delta, gap,
+                auxiliary, interval_start, valid, delta, gap,
             )
         if self._sealed_by_deadline and not self._pending_frames and not self.done.is_set():
             self._finish_success_locked()
@@ -1157,14 +1165,10 @@ class CaptureSession:
                 if self.done.is_set():
                     return
             if not self.source_stale:
-                if self.sampler.last_seen is None:
-                    stale_elapsed = self._monotonic() - self._started_monotonic
-                else:
-                    stale_elapsed = (
-                        self._monotonic() - self._last_image_monotonic
-                        if self._last_image_monotonic is not None
-                        else 0.0
-                    )
+                stale_elapsed = self._monotonic() - (
+                    self._last_image_monotonic if self._last_image_monotonic is not None
+                    else self._started_monotonic
+                )
                 if stale_elapsed >= self.config.source_timeout_sec:
                     self._enter_source_stale_locked()
                 elif self._monotonic() >= self.deadline:

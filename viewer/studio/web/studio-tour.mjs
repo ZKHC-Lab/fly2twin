@@ -1025,7 +1025,7 @@ export function createTourPanel(container, host, options) {
     }
     ui.dist.textContent = `距采集相机 ${fmtUnits(distance)} 场景单位`;
     ui.dist.setAttribute('aria-label', `距最近采集相机的距离 ${fmtUnits(distance)} 场景单位`);
-    ui.dist.title = `${index === null ? '' : `最近的是第 ${index + 1} 个采集视角；`}场景单位与点云同坐标系，不是米；位移不等于观测，画面不是几何真值。`;
+    ui.dist.title = `${index === null ? '' : `最近的是第 ${index + 1} 个采集视角；`}距离沿用输入场景的单位；位移不等于观测，画面不是几何真值。`;
     ui.cov.textContent = proximity === 'near' ? '在采集位置附近' : proximity === 'edge' ? '已偏离采集路径' : proximity === 'far' ? '离采集路径很远' : '无法判断远近';
     ui.cov.className = `tp-cov is-${proximity}`;
     // 距离只是位移：离采集位置远时，画面是外推，不是几何真值。
@@ -1132,7 +1132,7 @@ export function createTourPanel(container, host, options) {
         el('label', { class: 'tp-field' }, el('span', { text: '公式采样' }), samples),
         el('label', { class: 'tp-field tp-check' }, loopBox, el('span', { text: '循环' })),
       ),
-      el('p', { class: 'tp-hint', text: '长度单位与点云相同（场景单位，不是米）；采集数据里没有米制标定。' }),
+      el('p', { class: 'tp-hint', text: '长度沿用输入场景的单位，只有输入声明米制时才是米。' }),
       el('h4', { text: '数学曲线公式' }),
       el('p', { class: 'tp-hint', text: 't 是 0–1 的归一化时间，可用 pi、sin/cos 等；参数写成 JSON。' }),
       el('div', { class: 'tp-formula' },

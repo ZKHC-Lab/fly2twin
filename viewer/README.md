@@ -25,9 +25,10 @@ microsoft-edge --user-data-dir="$HOME/.cache/drone-viewer-edge" --use-angle=gl-e
 
 ## 三维工作台
 
-在仓库根目录运行，工作台的两个视口可从同一机位查看点云和 3DGS。
+在仓库根目录运行，工作台的两个视口可从同一机位查看点云、3DGS、有界平面片和三角网格。平面片与网格走工作台的 WebGL2 视口，不走静态高斯演示页。
 
 - 打开并排对照：`python3 -m viewer open /path/to/export --compare`
+- 对照表面包的彩色渲染和实际三角网格：`python3 -m viewer open /path/to/unpacked-surface --compare`
 - 只检查输入，不打开浏览器：`python3 -m viewer inspect /path/to/export --json`
 
 选取场景、控制镜头和截图见[工作台说明](studio/README.md)。
