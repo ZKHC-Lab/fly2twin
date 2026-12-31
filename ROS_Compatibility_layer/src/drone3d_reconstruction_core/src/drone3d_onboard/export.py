@@ -43,7 +43,7 @@ def missing_windows(delivered, journal=None):
             for i in sorted(seen - delivered)], checked
 
 
-def export_session(records_root, session_id, destination, capture_profile, max_points=1000000, revisit=True,
+def export_session(records_root, session_id, destination, capture_profile, max_points=0, revisit=True,
                    journal_root=None):
     import cv2
     import yaml
@@ -51,8 +51,9 @@ def export_session(records_root, session_id, destination, capture_profile, max_p
     from drone3d_reconstruction_core.g4.backend_process import output_root
     from drone3d_reconstruction_core.storage_retention import write_export_marker
     from drone3d_reconstruction_core._common import sha256_file
-    if not 4 <= max_points <= 1000000:
-        raise ValueError('Delivery fusion max_points must be 4..1000000')
+    # 0 (default): the delivered cloud keeps every 2 cm voxel; N >= 4 enlarges the voxel until at most N points.
+    if max_points != 0 and max_points < 4:
+        raise ValueError('Delivery fusion max_points must be 0 (every 2 cm voxel) or at least 4')
     destination = Path(destination)
     if destination.exists():
         raise FileExistsError('Refusing to overwrite delivery: ' + str(destination))
@@ -204,7 +205,8 @@ def main():
     p.add_argument('--session', required=True)
     p.add_argument('--output', required=True, type=Path)
     p.add_argument('--capture-profile', required=True, type=Path)
-    p.add_argument('--max-points', type=int, default=1000000)
+    p.add_argument('--max-points', type=int, default=0,
+                   help='Point cap of the delivered cloud; 0 (default) keeps every 2 cm voxel')
     p.add_argument('--no-revisit', action='store_true', help='Keep the frame scales of the last revision (skip recon_core.revisit)')
     journal = p.add_mutually_exclusive_group(required=True)
     journal.add_argument('--journal-root', type=Path,

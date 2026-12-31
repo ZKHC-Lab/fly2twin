@@ -130,24 +130,37 @@ def reconstruct(data, images, out, settings):
     match(data, images, pairs, out / 'xfeat.npz', settings)
     stage('xfeat', tick)
     tick = time.perf_counter()
-    merge(data, db, out / 'xfeat.npz', out / 'mixed.db')
+    guard = settings.get('ba_holdout', False)
+    samples = merge(data, db, out / 'xfeat.npz', out / 'mixed.db', holdout=guard)
     stage('merge', tick)
     tick = time.perf_counter()
     options = dict(
         sigma=settings.get('position_sigma_m', 0.05), rotation_sigma_deg=settings.get('rotation_sigma_deg'), gpu=gpu
     )
     size = settings.get('ba_chunk_frames')
+    solve_dir = out
+    if guard:
+        solve_dir = out / 'candidate'
+        solve_dir.mkdir()
     if size and len(data['frame_ids']) > size:
         from .chunks import build_chunked
 
         overlap = settings.get('ba_chunk_overlap') or max(1, size // 10)
         build_chunked(
-            data, out / 'mixed.db', images, out, size, overlap, log=lambda row: print(row, flush=True),
+            data, out / 'mixed.db', images, solve_dir, size, overlap, log=lambda row: print(row, flush=True),
             by=settings.get('ba_chunk_by', 'graph'), **options
         )
     else:
-        build(data, out / 'mixed.db', images, out, **options)
+        build(data, out / 'mixed.db', images, solve_dir, **options)
     stage('global_ba', tick)
+    diagnostics = {}
+    if guard:
+        from .holdout import select
+
+        diagnostics['holdout'] = select(data, out, samples)
+        print('BA holdout:', diagnostics['holdout'], flush=True)
+    if settings.get('xfeat_debias'):
+        diagnostics['xfeat_debias'] = True
     dump(
         out / 'report.json',
         dict(
@@ -159,5 +172,6 @@ def reconstruct(data, images, out, settings):
             feature_sources=['SIFT', 'XFeat'],
             candidate_pairs=len(pairs),
             ba_chunk_frames=size if size and len(data['frame_ids']) > size else None,
+            **diagnostics,
         ),
     )

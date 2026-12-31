@@ -1,4 +1,4 @@
-import {prepareTrajectory,trajectoryState} from './trajectory-core.mjs';
+import {prepareTrajectory,prepareCaptureTrajectory,pickCapture,trajectoryState} from './trajectory-core.mjs';
 import {SceneCache} from './scene-cache.mjs';
 import {defaultFilters,filtersForLabels,effectiveColorMode,buildPlan,sourceAt} from './source-core.mjs';
 import {createPicker} from './pick.js';
@@ -19,7 +19,7 @@ if(!gl){$('error').textContent='此浏览器无法创建 WebGL2 上下文。请�
 let manifest,items=[],current=0,groups=[],colorMode=0,pointSize=1.5,auto=false,loading=false,last=0;
 let fullMin,fullMax,commonBounds,selectionVersion=0,controller=null,dirty=false;
 let hasView=false,activeScene=null;
-let trajectory=null,trajectoryEnabled=new URLSearchParams(location.search).get('trajectory')!=='0';
+let trajectory=null,hoveredCapture=-1,trajectoryEnabled=new URLSearchParams(location.search).get('trajectory')!=='0';
 let provenance=null,sampleStride=1,filters=defaultFilters(),renderPlan=[],pickMode=false,picker=null;
 let visiblePoints=0,frameCatalog=new Map(),nativeWindowIds=true;
 let sourceWorldUp=[...Z_UP],displayMatrix=displayRotation(sourceWorldUp),lastPicked=null,lastError=null;
@@ -43,44 +43,86 @@ const loc={p:gl.getAttribLocation(prog,'position'),c:gl.getAttribLocation(prog,'
 // A separate shader keeps line rasterization independent of point sprites.
 const trajectoryProgram=gl.createProgram();
 gl.attachShader(trajectoryProgram,shader(gl.VERTEX_SHADER,`#version 300 es
-in vec3 position;uniform mat4 mvp;uniform float markerSize;
-void main(){gl_Position=mvp*vec4(position,1.0);gl_PointSize=markerSize;}`));
+in vec3 position,axis;uniform mat4 mvp;uniform float markerSize;uniform vec2 viewportSize;out vec2 heading;
+void main(){
+  vec4 p=mvp*vec4(position,1.),d=mvp*vec4(axis,0.);
+  vec2 v=(d.xy*p.w-p.xy*d.w)*viewportSize;
+  heading=length(v)>.0001?normalize(v):vec2(0.);
+  gl_Position=p;gl_PointSize=markerSize;
+}`));
 gl.attachShader(trajectoryProgram,shader(gl.FRAGMENT_SHADER,`#version 300 es
-precision highp float;uniform vec3 color;uniform bool marker;out vec4 outColor;
-void main(){if(marker&&length(gl_PointCoord-vec2(.5))>.5)discard;outColor=vec4(color,1.0);}`));
+precision highp float;uniform vec3 color;uniform int marker;in vec2 heading;out vec4 outColor;
+void main(){
+  outColor=vec4(color,1.);
+  if(marker==0)return;
+  vec2 p=(gl_PointCoord-.5)*vec2(2.,-2.);
+  if(marker==1){if(length(p)>1.)discard;return;}
+  float tip=dot(p,heading),side=abs(dot(p,vec2(-heading.y,heading.x)));
+  float edge=length(p)-.45;
+  if(tip>.25)edge=min(edge,side+.55*(tip-.97));
+  if(edge>.02)discard;
+  outColor.rgb=mix(color,vec3(.03,.12,.16),smoothstep(-.14,-.04,edge));
+}`));
 gl.linkProgram(trajectoryProgram);if(!gl.getProgramParameter(trajectoryProgram,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(trajectoryProgram));
 const trajectoryLoc={p:gl.getAttribLocation(trajectoryProgram,'position'),m:gl.getUniformLocation(trajectoryProgram,'mvp'),color:gl.getUniformLocation(trajectoryProgram,'color'),marker:gl.getUniformLocation(trajectoryProgram,'marker'),size:gl.getUniformLocation(trajectoryProgram,'markerSize')};
+trajectoryLoc.axis=gl.getAttribLocation(trajectoryProgram,'axis');
+trajectoryLoc.viewport=gl.getUniformLocation(trajectoryProgram,'viewportSize');
 function clearTrajectory(){
+  hoverCapture(-1);
   for(const track of trajectory?.tracks??[]){gl.deleteVertexArray(track.vao);gl.deleteBuffer(track.buffer);}
   trajectory=null;updateTrajectoryControls();
 }
-function installTrajectory(document,worldUp){
-  const prepared=prepareTrajectory(document,worldUp);clearTrajectory();trajectory=prepared;
-  for(const track of trajectory.tracks){
+function installTrajectory(prepared){
+  clearTrajectory();trajectory=prepared;
+  for(const track of trajectory?.tracks??[]){
     track.buffer=gl.createBuffer();track.vao=gl.createVertexArray();gl.bindVertexArray(track.vao);
-    gl.bindBuffer(gl.ARRAY_BUFFER,track.buffer);gl.bufferData(gl.ARRAY_BUFFER,track.positions,gl.STATIC_DRAW);
-    gl.enableVertexAttribArray(trajectoryLoc.p);gl.vertexAttribPointer(trajectoryLoc.p,3,gl.FLOAT,false,12,0);
+    gl.bindBuffer(gl.ARRAY_BUFFER,track.buffer);gl.bufferData(gl.ARRAY_BUFFER,track.vertices??track.positions,gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(trajectoryLoc.p);gl.vertexAttribPointer(trajectoryLoc.p,3,gl.FLOAT,false,track.vertices?24:12,0);
+    if(track.vertices){gl.enableVertexAttribArray(trajectoryLoc.axis);gl.vertexAttribPointer(trajectoryLoc.axis,3,gl.FLOAT,false,24,12);}
   }
   gl.bindVertexArray(null);updateTrajectoryControls();invalidate();
+}
+function setCaptureViews(views){
+  // Explicit PLY tracks may represent distinct components. Never replace them
+  // with a single joined path or assign their points unrelated camera poses.
+  if(!items[current]?.trajectory){
+    installTrajectory(prepareCaptureTrajectory(views));
+    if(window.viewerState)setViewerState({...window.viewerState});
+  }
+  return trajectoryState(trajectory,trajectoryEnabled);
 }
 function updateTrajectoryControls(){
   const state=trajectoryState(trajectory,trajectoryEnabled);
   $('trajectoryEnabled').checked=trajectoryEnabled;$('trajectoryEnabled').disabled=!trajectory;
-  $('trajectoryInfo').textContent=trajectory?`${trajectory.label} · ${state.tracks} 段轨迹 · ${state.points.toLocaleString()} 点 · ${state.segments.toLocaleString()} 连线段。每段绿色起点、红色终点。`:'本结果未提供轨迹。';
+  $('trajectoryInfo').textContent=trajectory?.captureViews?`${state.points.toLocaleString()} 个采集机位 · 绿色起点、红色终点。单击机位跳转，点选来源优先。`
+    :trajectory?`${trajectory.label} · ${state.tracks} 段轨迹 · ${state.points.toLocaleString()} 点 · ${state.segments.toLocaleString()} 连线段。每段绿色起点、红色终点。`:'本结果未提供轨迹。';
   $('trajectoryInfo').dataset.trajectoryState=JSON.stringify(state);
 }
-function setTrajectoryEnabled(value){trajectoryEnabled=value;updateTrajectoryControls();invalidate();if(window.viewerState)setViewerState({...window.viewerState});notifyChange('display',{trajectoryEnabled:value});}
-function drawTrajectory(mvp,ratio){
+function setTrajectoryEnabled(value){trajectoryEnabled=value;hoverCapture(-1);updateTrajectoryControls();invalidate();if(window.viewerState)setViewerState({...window.viewerState});notifyChange('display',{trajectoryEnabled:value});}
+function drawTrajectory(mvp,ratio,viewport){
   if(!trajectory||!trajectoryEnabled)return;
   // Explicit overlay: see the path even inside dense surfaces. This is not a depth/visibility test.
   gl.disable(gl.DEPTH_TEST);gl.depthMask(false);gl.useProgram(trajectoryProgram);
   gl.uniformMatrix4fv(trajectoryLoc.m,false,mvp);gl.uniform1f(trajectoryLoc.size,9*ratio);
+  gl.uniform2f(trajectoryLoc.viewport,viewport.w,viewport.h);
   gl.lineWidth(Math.min(3*ratio,gl.getParameter(gl.ALIASED_LINE_WIDTH_RANGE)[1]));
   for(const track of trajectory.tracks){
     gl.bindVertexArray(track.vao);gl.uniform1i(trajectoryLoc.marker,0);gl.uniform3fv(trajectoryLoc.color,track.rgb);
     gl.drawArrays(gl.LINE_STRIP,0,track.points.length);
-    gl.uniform1i(trajectoryLoc.marker,1);gl.uniform3fv(trajectoryLoc.color,[.15,1,.32]);gl.drawArrays(gl.POINTS,0,1);
-    gl.uniform3fv(trajectoryLoc.color,[1,.22,.25]);gl.drawArrays(gl.POINTS,track.points.length-1,1);
+    gl.uniform1i(trajectoryLoc.marker,trajectory.captureViews?2:1);
+    if(trajectory.captureViews){
+      gl.uniform1f(trajectoryLoc.size,18*ratio);
+      gl.drawArrays(gl.POINTS,0,track.points.length);
+      gl.uniform1f(trajectoryLoc.size,26*ratio);
+    }
+    gl.uniform3fv(trajectoryLoc.color,[.15,1,.32]);gl.drawArrays(gl.POINTS,0,1);
+    if(track.points.length>1||!trajectory.captureViews){
+      gl.uniform3fv(trajectoryLoc.color,[1,.22,.25]);gl.drawArrays(gl.POINTS,track.points.length-1,1);
+    }
+    if(hoveredCapture>=0){
+      gl.uniform1f(trajectoryLoc.size,36*ratio);gl.uniform3fv(trajectoryLoc.color,[1,.84,.25]);
+      gl.drawArrays(gl.POINTS,hoveredCapture,1);
+    }
   }
   gl.lineWidth(1);gl.depthMask(true);gl.enable(gl.DEPTH_TEST);gl.bindVertexArray(null);
 }
@@ -89,7 +131,7 @@ function viewportFor(width,height){
     ?calibratedViewport(width,height,camera.projection.resolution)
     :{x:0,y:0,w:width,h:height};
 }
-function updateCameraDataset(){canvas.dataset.camera=JSON.stringify(legacyCamera(camera));}
+function updateCameraDataset(){hoverCapture(-1);canvas.dataset.camera=JSON.stringify(legacyCamera(camera));}
 function notifyCamera(){window.dispatchEvent(new Event('studio-camera'));}
 function notifyChange(kind='interaction',detail={}){
   if(window.viewerState)setViewerState({...window.viewerState});
@@ -166,6 +208,7 @@ async function load(index){
   if(!manifest)return {ok:false,error:'目录尚未载入'};
   controller?.abort();controller=new AbortController();
   const signal=controller.signal,version=++selectionVersion;
+  const keepCapture=index===current&&!!trajectory?.captureViews;
   loading=true;lastError=null;current=index;$('method').value=index;
   const it=items[index],full=$('density').value==='full',expected=full?it.full_points:it.preview_points,started=performance.now();
   const url=full?it.ply:it.preview;
@@ -178,12 +221,12 @@ async function load(index){
     const a=document.createElement('a');a.href=link;a.download=it.id+(link===it.ply?'_full.ply':'_preview.ply');a.textContent=label;
     if($('downloads').childNodes.length)$('downloads').append(' · ');$('downloads').append(a);
   }
-  clearTrajectory();lastPicked=null;$('picked').hidden=true;
+  drag=null;hoverCapture(-1);if(!keepCapture)clearTrajectory();lastPicked=null;$('picked').hidden=true;
   setViewerState({id:it.id,mode:full?'full':'preview',ready:false,points:0});
   try{
     const display=resolveDisplay(it);sourceWorldUp=display.worldUp;displayMatrix=display.rotation;
     const calibration=normalizeCalibration(it.captureCalibration);
-    camera=normalizePose({eye:camera.eye,target:camera.target,up:camera.up,projection:calibration?{kind:'calibrated',...calibration}:{kind:'perspective',fovY:DEFAULT_FOV_Y}},camera.projection);
+    if(!keepCapture)camera=normalizePose({eye:camera.eye,target:camera.target,up:camera.up,projection:calibration?{kind:'calibrated',...calibration}:{kind:'perspective',fovY:DEFAULT_FOV_Y}},camera.projection);
     $('axes').textContent=isCanonicalZUp(sourceWorldUp)?'Z-up 输入 → 显示 (X, Z, −Y)':sourceWorldUp[0]===0&&sourceWorldUp[1]===1&&sourceWorldUp[2]===0?'Y-up 输入 → 保持坐标':`世界 up (${sourceWorldUp.map(v=>v.toFixed(3)).join(', ')}) → 显示 Y-up`;
     const response=await fetch(url,{method:'HEAD',cache:'no-store',signal});
     if(!response.ok)throw Error(response.status===409?'点云或来源标签已变化且检查失败，请核查后重启查看服务':'源文件检查失败 '+response.status);
@@ -200,7 +243,7 @@ async function load(index){
       const trajectoryResponse=await fetch(it.trajectory,{cache:'no-store',signal});
       if(!trajectoryResponse.ok)throw Error('轨迹检查失败 '+trajectoryResponse.status+'，文件变化后请重启服务');
       const document=await trajectoryResponse.json();if(version!==selectionVersion)return {ok:false,aborted:true};
-      installTrajectory(document,sourceWorldUp);
+      installTrajectory(prepareTrajectory(document,sourceWorldUp));
     }
     if(!scene&&it.provenance){
       const sourceResponse=await fetch(it.provenance,{cache:'no-store',signal});
@@ -259,7 +302,7 @@ function draw(t){
       gl.uniform3fv(loc.w,colorMode===2&&provenance?timeTint(p.tint):windowTint(g.w));gl.uniform1i(loc.linear,g.linear?1:0);
       gl.drawArrays(gl.POINTS,g.offset+p.first,p.count);vertices+=p.count;
     }
-    drawTrajectory(mvp,ratio);gl.bindVertexArray(null);frameCount++;
+    drawTrajectory(mvp,ratio,viewport);gl.bindVertexArray(null);frameCount++;
     if(loading){lastLoadPaint=t;metrics.loadingDraws++;metrics.loadingVertices+=vertices;}
     canvas.dataset.renderState=JSON.stringify({frameCount,vertices,loading,width:w,height:h,viewport,colorMode,effectiveColorMode:effectiveColorMode(colorMode,windowLabelsAvailable(),!!provenance),pointSize,drawCalls:renderPlan.length,projection:camera.projection.kind,trajectory:trajectoryState(trajectory,trajectoryEnabled)});
   }
@@ -275,14 +318,47 @@ function applyGesture(kind,dx=0,dy=0){
   hasView=true;invalidate();updateCameraDataset();
   return getCamera();
 }
-canvas.onpointerdown=e=>{drag={x:e.clientX,y:e.clientY,startX:e.clientX,startY:e.clientY,moved:false,button:e.button};canvas.setPointerCapture(e.pointerId);};
-canvas.onpointerup=e=>{const d=drag;drag=null;publishView(true);if(d&&!d.moved&&d.button===0&&(pickMode||e.altKey))pickSource(e);};
+function hoverCapture(index){
+  if(index===hoveredCapture)return;
+  hoveredCapture=index;
+  canvas.style.cursor=pickMode?'crosshair':index>=0?'pointer':'';
+  const frame=trajectory?.captureViews?.[index]?.frame_id;
+  canvas.title=index<0?'':`${frame==null?`采集机位 ${index+1}`:`采集帧 ${frame}`} · 点击跳到此机位`;
+  invalidate();
+}
+function captureAt(e){
+  if(!trajectoryEnabled||!trajectory?.captureViews||loading||pickMode||e.altKey||e.shiftKey||e.ctrlKey||e.metaKey||!canvas.width||!canvas.height)return -1;
+  const rect=canvas.getBoundingClientRect(),v=viewportFor(canvas.width,canvas.height);
+  const sx=rect.width/canvas.width,sy=rect.height/canvas.height;
+  return pickCapture(trajectory,viewProjection(camera,v.w,v.h),{
+    left:rect.left+v.x*sx,top:rect.top+(canvas.height-v.y-v.h)*sy,width:v.w*sx,height:v.h*sy,
+  },e.clientX,e.clientY);
+}
+canvas.onpointerdown=e=>{
+  drag={id:e.pointerId,x:e.clientX,y:e.clientY,startX:e.clientX,startY:e.clientY,moved:false,button:e.button,capture:e.button===0?captureAt(e):-1};
+  canvas.setPointerCapture(e.pointerId);
+};
+canvas.onpointerup=e=>{
+  if(drag?.id!==e.pointerId)return;
+  const d=drag;drag=null;
+  if(!d.moved&&d.button===0&&Math.hypot(e.clientX-d.startX,e.clientY-d.startY)<=4){
+    if(pickMode||e.altKey)pickSource(e);
+    else if(d.capture>=0&&d.capture===captureAt(e)){
+      const view=trajectory.captureViews[d.capture];
+      auto=false;$('rotate').textContent='自动旋转：关';
+      setCamera(view);notifyCamera();notifyChange('capture',{index:d.capture,frameId:view.frame_id});
+    }
+  }
+  publishView(true);
+};
+canvas.onpointerleave=()=>hoverCapture(-1);
 canvas.onpointercancel=()=>{drag=null;publishView(true);};canvas.oncontextmenu=e=>e.preventDefault();
 canvas.onpointermove=e=>{
-  if(!drag)return;
+  if(!drag){hoverCapture(captureAt(e));return;}
+  if(drag.id!==e.pointerId)return;
   const dx=e.clientX-drag.x,dy=e.clientY-drag.y;
   if(Math.hypot(e.clientX-drag.startX,e.clientY-drag.startY)>4)drag.moved=true;
-  if((pickMode||e.altKey)&&!drag.moved)return;
+  if((pickMode||e.altKey||drag.capture>=0)&&!drag.moved)return;
   camera=drag.button===2||e.shiftKey?panCamera(camera,dx,dy):rotateCamera(camera,dx,dy);
   hasView=true;drag.x=e.clientX;drag.y=e.clientY;invalidate();publishView();notifyCamera();
 };
@@ -378,7 +454,7 @@ function setColor(mode){
   if(window.viewerState)setViewerState({...window.viewerState});
   notifyChange('display',{colorMode:effectiveColorMode(colorMode,windowLabelsAvailable(),!!provenance)});
 }
-function setPickMode(value){pickMode=value;$('pickMode').checked=value;canvas.style.cursor=value?'crosshair':'';notifyChange('display',{pickMode:value});}
+function setPickMode(value){pickMode=value;hoverCapture(-1);$('pickMode').checked=value;canvas.style.cursor=value?'crosshair':'';notifyChange('display',{pickMode:value});}
 function pickSource(event){
   if(loading)return;
   $('picked').hidden=false;$('pickedBody').replaceChildren();
@@ -464,7 +540,7 @@ function getState(){
     displayBounds:fullMin&&fullMin.every(Number.isFinite)?{min:[...fullMin],max:[...fullMax]}:null,
     worldUp:[...sourceWorldUp],displayUp:[...Y_UP],projection:poseOf(camera).projection,camera:poseOf(camera),
     render:renderInfo(),device:getDeviceInfo(),lastPicked:lastPicked?structuredClone(lastPicked):null,
-    trajectory:trajectoryState(trajectory,trajectoryEnabled),provenanceAvailable:!!provenance,
+    trajectory:trajectoryState(trajectory,trajectoryEnabled),captureViewCount:trajectory?.captureViews?.length??0,provenanceAvailable:!!provenance,
     cache:{bytes:cache.bytes,limit:cache.limit},loading,errorMessage:lastError,
   };
 }
@@ -533,7 +609,7 @@ async function control(options){
   }
   return getState();
 }
-window.studioPort={getState,getCamera,setCamera,gesture,control,getCanvas:()=>canvas};
+window.studioPort={getState,getCamera,setCamera,setCaptureViews,gesture,control,getCanvas:()=>canvas};
 new ResizeObserver(()=>invalidate()).observe(canvas);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)invalidate();});
 if($('clearCache'))$('clearCache').onclick=()=>{cache.clear();updateCacheNote();if(window.viewerState)setViewerState({...window.viewerState});notifyChange('display',{cacheCleared:true});};

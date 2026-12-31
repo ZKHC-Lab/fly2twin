@@ -11,7 +11,7 @@ def readonly(path):
     return sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
 
 
-def merge(data, sift_path, xfeat_path, destination):
+def merge(data, sift_path, xfeat_path, destination, holdout=False):
     from . import database as union
 
     HERE = destination.parent
@@ -74,6 +74,11 @@ def merge(data, sift_path, xfeat_path, destination):
             None,
             None,
         )
+    samples = None
+    if holdout:
+        from .holdout import reserve
+
+        samples = reserve(image_ids, skeys, dict(zip(image_ids, keys)), sm, sg, xm)
     shifts = {i: len(key) for i, key in skeys.items()}
     identity = {i: i for i in image_ids}
     raw, _ = union.combine(sm, xm, identity, shifts)
@@ -116,3 +121,4 @@ def merge(data, sift_path, xfeat_path, destination):
             seconds=time.perf_counter() - start,
         ),
     )
+    return samples

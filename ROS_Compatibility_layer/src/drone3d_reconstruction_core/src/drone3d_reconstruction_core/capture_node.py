@@ -29,6 +29,7 @@ from drone3d_reconstruction_msgs.srv import (
 
 from .capture import CaptureConfig, CaptureConfigError
 from .capture_action_server import CaptureActionServer
+from .capture_advice import CaptureAdvice
 from .snapshot_validator import SnapshotSafetyLimits
 from ._common import converts_to_finite as _finite
 
@@ -241,6 +242,7 @@ class CaptureNode:
             raise TypeError("node parameters are required")
         self._params = dict(params)
         self._state = CaptureDiagnosticsState()
+        self._advice = CaptureAdvice()
         self._server = None
         self._runtime = None
         self._config = None
@@ -343,6 +345,12 @@ class CaptureNode:
             if self._server is not None
             else {"running": False, "stage": "not_ready"}
         )
+        try:
+            server_snapshot["capture_advice"] = self._advice.poll(server_snapshot)
+        except Exception:
+            # Optional telemetry must not take down the diagnostics timer.
+            self._advice = CaptureAdvice()
+            server_snapshot["capture_advice"] = "未知：无法解析定位或外参"
         message = assemble_diagnostics_array(state, server_snapshot)
         try:
             message.header.stamp = rospy.Time.now()
@@ -437,6 +445,8 @@ def _input_status(config, server, not_ready):
         values.extend(
             [
                 kv("received_images", session["received_images"]),
+                kv("advice_scene", session.get("scene_id", "")),
+                kv("capture_advice", server.get("capture_advice", "")),
                 kv("skipped_images", session["skipped_images"]),
                 kv("selected_frames", session["selected_frames"]),
                 kv("odometry_gaps", session["odometry_gaps"]),

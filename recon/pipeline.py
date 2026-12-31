@@ -38,6 +38,13 @@ def file_inputs(cfg):
     pose = cfg.get('pose', {})
     if pose.get('xfeat_weights'):
         paths.append(Path(pose['xfeat_weights']))
+    metric = pose.get('metric', {})
+    if isinstance(metric, dict) and isinstance(metric.get('position_track'), str) and metric['position_track'].strip():
+        paths.append(Path(metric['position_track']))
+    if isinstance(metric, dict) and metric.get('luma_imu') is True and cfg.get('video'):
+        from .poses.luma import sidecars
+
+        paths.extend(sidecars(cfg['video']))
     if cfg.get('eval', {}).get('omega_dir'):
         folder = Path(cfg['eval']['omega_dir'])
         paths += [folder / name for name in ('depth.npy', 'conf.npy', 'frame_ids.npy')]
@@ -248,7 +255,9 @@ def pose(cfg, out, root):
     refine = settings.get('refine', 'none')
     metric = settings.get('metric', {})
     unitless = provider != 'external' or settings.get('units', 'meters') == 'arbitrary'
-    if unitless and metric.get('camera_height_m') is None and metric.get('speed_mps') is None:
+    track = metric.get('position_track')
+    inertial = metric.get('luma_imu', False)
+    if unitless and metric.get('camera_height_m') is None and metric.get('speed_mps') is None and track is None and not inertial:
         from .config import UNITLESS
 
         raise ValueError(UNITLESS.format(provider=provider))
@@ -279,13 +288,22 @@ def pose(cfg, out, root):
     height, speed = (settings.get('metric', {}).get(key) for key in ('camera_height_m', 'speed_mps'))
     if 'up_from' in settings.get('metric', {}) and report['units'] != 'arbitrary':
         raise ValueError('pose.metric.up_from sets the up direction of poses without a unit; these poses are in metres')
-    if report['units'] == 'arbitrary' and (height is not None or speed is not None):
-        from .poses.metric import camera_height_scale, speed_scale
+    if report['units'] != 'arbitrary' and track is not None:
+        raise ValueError('pose.metric.position_track cannot rescale poses already in metres')
+    if report['units'] == 'arbitrary' and (height is not None or speed is not None or track is not None or inertial):
+        from .poses.metric import camera_height_scale, position_scale, speed_scale
 
-        if height is not None:
+        if inertial:
+            from .poses.luma import resolve
+
+            scale, diagnostic = resolve(cfg['video'], load_json(root / 'prepare/extract.json'), data, speed)
+        elif track is not None:
+            scale, diagnostic = position_scale(data['c2w'], data['frame_ids'], data['timestamp_ns'], track)
+        elif height is not None:
             scale, diagnostic = camera_height_scale(data['c2w'], data['points'], height)
         else:
-            scale, diagnostic = speed_scale(data['c2w'], data['timestamp_ns'], speed)
+            kwargs = {'time_based': True} if metric.get('time_based') else {}
+            scale, diagnostic = speed_scale(data['c2w'], data['timestamp_ns'], speed, **kwargs)
             if settings.get('metric', {}).get('up_from', 'walk') == 'images':
                 from .poses.gravity import replace_walk_up
 
@@ -333,10 +351,11 @@ def depth_grid(cfg, manifest):
 
 
 def fuse(cfg, out, root):
+    from .config import init_point_limit
     from .depth.cache import load_windows
     from recon_core.scale import batch_window_scales
     from .fusion.cloud import cache_depths
-    from recon_core.fusion import colored_cloud, gaussian_init_cloud
+    from recon_core.fusion import colored_cloud
 
     data = load_cameras(root)
     ids, poses, K = data['frame_ids'], data['c2w'], data['K']
@@ -362,9 +381,10 @@ def fuse(cfg, out, root):
     depths, good, loose, frame_scales = cache_depths(retained, scales, ids, out / 'cache', width, height)
     paths = {str(r['frame_id']): r['path'] for r in data['manifest']['frames']}
     sw, sh = data['manifest']['resolution']
-    cap = int(cfg.get('fusion', {}).get('max_points', 300000))
-    if not 4 <= cap <= 1000000:
-        raise ValueError('Initialization cap must be 4..1000000')
+    # The delivered cloud keeps every 2 cm voxel; fusion.max_points (optional) caps it by enlarging the voxel.
+    cap = int(cfg.get('fusion', {}).get('max_points') or 0)
+    if 0 < cap < 4:
+        raise ValueError('fusion.max_points must be at least 4 (leave it unset to keep every 2 cm voxel)')
     Kd, depth_train, good_train = resize_K(K[train], width, height, sw, sh), depths[train], good[train]
     fusion = cfg.get('fusion', {})
     frame_mode = fusion.get('scale_mode', 'window') == 'frame'
@@ -398,9 +418,15 @@ def fuse(cfg, out, root):
         depths[train] = depth_train
         depths.flush()
     # fusion.gpu (on by default): the multiview check on the GPU, frames decoded once in threads (recon/fusion/gpu.py)
-    start_cap = int(cfg.get('fusion', {}).get('init_max_points', cap))
-    if not 4 <= start_cap <= 5000000:
-        raise ValueError('fusion.init_max_points must be 4..5000000')
+    start_cap = init_point_limit(fusion)
+    init_options = {}
+    if 'init_block_size' in fusion:
+        from .fusion.blocks import gaussian_init_cloud
+
+        init_options.update(block_size=fusion['init_block_size'], overlap=fusion.get('init_block_overlap'))
+    else:
+        from recon_core.fusion import gaussian_init_cloud
+
     gpu = {}
     if cfg.get('fusion', {}).get('gpu', True):
         from .fusion.gpu import FramePoints, ImageReader
@@ -414,7 +440,8 @@ def fuse(cfg, out, root):
         np.savez(out / 'initial.npz', points=xyz.astype(np.float32), colors=rgb.astype(np.float32))
         # A second cloud for the Gaussians to start from: complete rather than accurate (recon_core.fusion docstring).
         start, start_rgb, start_info = gaussian_init_cloud(
-            train_ids, poses[train], Kd, depth_train, loose[train], paths, max_points=start_cap, **gpu
+            train_ids, poses[train], Kd, depth_train, loose[train], paths, max_points=start_cap,
+            max_gaussians=cfg.get('train', {}).get('max_gaussians'), **gpu, **init_options
         )
     finally:
         if gpu:

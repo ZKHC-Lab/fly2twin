@@ -34,6 +34,7 @@ from drone3d_reconstruction_core.capture import (
     allocate_snapshot_transaction,
     validate_capture_goal,
 )
+from drone3d_reconstruction_core.capture_advice import CaptureAdvice
 
 
 class CaptureTestBase(unittest.TestCase):
@@ -1105,6 +1106,37 @@ class AuxiliaryContractV4Test(CaptureTestBase):
             tf_static_topic="/tf_static",
             max_goal_frames=max_frames,
         )
+
+    def test_advice_reads_only_selected_poses_with_static_camera_mount(self):
+        config = self.make_aux_config(max_frames=8)
+        session = self.make_session(config, validate_capture_goal(self.make_goal(max_frames=8), config))
+        tracker = CaptureAdvice()
+        tf = self.tf_message(10, parent="body", child=config.camera_frame_id)
+        session.on_tf(tf, static=False)
+        for i in range(7):
+            sec, nsec = divmod(10_000_000_000 + 250_000_000 * i, 10**9)
+            odom = self.odometry_message(sec, nsec)
+            odom.pose.pose.position.z = i/4
+            session.on_odometry(odom)
+            session.on_image(self.image_message(sec, nsec))
+        snap = session.snapshot()
+        self.assertEqual(len(snap["advice_frames"]), 4)
+        self.assertIn("外参", tracker.poll(dict(session=snap, latest_image_stamp=(sec, nsec),
+                                                latest_image_wall_age_sec=0.)))
+        session.on_tf(tf, static=True)
+        for i in range(4, 8):
+            sec, nsec = divmod(10_000_000_000 + 500_000_000 * i, 10**9)
+            odom = self.odometry_message(sec, nsec)
+            odom.pose.pose.position.z = i/2
+            session.on_odometry(odom)
+            session.on_image(self.image_message(sec, nsec))
+        self.assertIsNone(session.error)
+        self.assertEqual(session.writer.frame_count, 8)
+        status = dict(session=session.snapshot(), latest_image_stamp=(sec, nsec), latest_image_wall_age_sec=0.)
+        # Four mounted samples: first two movement checks, no third yet. The
+        # later static transform must not retroactively label earlier frames.
+        self.assertFalse(tracker.poll(status).startswith("补拍"))
+        self.assertFalse(CaptureAdvice().poll(status).startswith("补拍"))
 
     def test_v4_saves_and_reads_back_full_auxiliary_payloads(self):
         config = self.make_aux_config()

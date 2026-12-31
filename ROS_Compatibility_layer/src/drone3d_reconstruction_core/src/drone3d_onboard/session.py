@@ -84,7 +84,7 @@ def load_session(records, cache, require_complete=True):
     return rows, windows, depth, good
 
 
-def fuse_session(records, cache, max_points=1000000, require_complete=True, revisit=False):
+def fuse_session(records, cache, max_points=0, require_complete=True, revisit=False):
     """``revisit``: correct the frame scales with surfaces other windows saw again (recon_core.revisit)
     before fusing; the cached depth is rewritten and every row gets ``revisit_log_scale``."""
     rows, windows, depth, good = load_session(records, cache, require_complete)

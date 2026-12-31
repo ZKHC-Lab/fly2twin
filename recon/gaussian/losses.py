@@ -32,7 +32,31 @@ def log_depth_l1(rendered, prior, mask):
     return (rendered[mask].clamp_min(1e-6).log() - prior[mask].log()).abs().mean()
 
 
-DEPTH_LOSSES = dict(pearson=inverse_depth_pearson, log=log_depth_l1)
+def surface_depth(rendered, prior, mask):
+    """Log depth with a near-side margin and local slope agreement, never across a prior depth edge.
+
+    The prior and the rendered expected optical Z must already share a scale. This constrains visible
+    surfaces, not individual Gaussians: a transparent floater can still hide in the expectation.
+    """
+    import math
+    import torch
+
+    valid = mask & torch.isfinite(prior) & (prior > 0)
+    target = prior.masked_fill(~valid, 1).log()
+    residual = rendered.masked_fill(~valid, 1).clamp_min(1e-6).log() - target
+    point = residual.abs() + (math.log(0.9) - residual).relu()
+    loss = point.sum() / valid.sum().clamp_min(1)
+    # Relative slopes at neighbouring pixels are invariant to a common change of units.
+    total, count = 0, 0
+    for dim in (0, 1):
+        ok = valid.transpose(0, dim)
+        pairs = ok[1:] & ok[:-1] & (target.diff(dim=dim).abs().transpose(0, dim) <= math.log(1.03))
+        total = total + (residual.transpose(0, dim).diff(dim=0).abs() * pairs).sum()
+        count = count + pairs.sum()
+    return loss + 0.5 * total / count.clamp_min(1)
+
+
+DEPTH_LOSSES = dict(pearson=inverse_depth_pearson, log=log_depth_l1, surface=surface_depth)
 
 
 def anisotropy(log_scales, max_ratio=10.0):

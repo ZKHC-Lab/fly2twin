@@ -48,7 +48,7 @@ depth:
   new_frames: 30
   overlap: 10
 fusion:
-  max_points: 1000000
+  init_max_points: auto  # Observed surface and local detail; use 1000000 for the fixed-cap baseline
 train:
   aniso_lambda: 0.1
   depth_lambda: 0.1

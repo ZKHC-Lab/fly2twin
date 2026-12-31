@@ -60,6 +60,10 @@ def test_landing_ba_record_beside_an_unchanged_manifest(tmp_path):
     record['quality_checks'] = {'observed_at_least_97pct': True, 'sampson_p50_at_most_07px': False}
     (root / 'onboard_ba/record.json').write_text(json.dumps(record))
     assert load(root)[1] == 'landing global BA (quality checks failed: sampson_p50_at_most_07px)'
+    record['quality_checks']['holdout_accepted'] = False
+    (root / 'onboard_ba/record.json').write_text(json.dumps(record))
+    restored, source = load(root)
+    assert source == 'onboard LIO frame_pose' and restored['frames'][1]['c2w'][0][3] == 1.
     np.savez(root / 'onboard_ba/cameras.npz', frame_ids=np.arange(2), c2w=np.tile(np.eye(4), (2, 1, 1)))
     with pytest.raises(ValueError, match='does not match onboard_ba/record.json'):
         load(root)

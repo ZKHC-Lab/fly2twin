@@ -9,7 +9,7 @@ Two paths, one fusion (the one ``drone3d_onboard.export`` runs, ``recon_core.fus
   Or, with ``run``, the fusion inputs of an offline ``recon`` run on the package with the landing BA poses (its own
    depth maps, window or frame scales, the frames of its training split), fused the same way.
 
-The cloud is the delivered one: 2 cm voxels, enlarged until it holds at most ``max_points``. It is scored
+The cloud is the delivered one: every 2 cm voxel (enlarged only when ``max_points`` asks for fewer points). It is scored
 with ``recon.evaluation.lidar.distances`` (identity, no registration) and written with the digests of every input.
 Colours do not enter the distances, so the images are not read.
 """
@@ -217,7 +217,7 @@ class _Reader:
         return np.zeros(((H + 1) // 2, (W + 1) // 2, 3), np.uint8)
 
 
-def fuse_package(data, revisit, max_points=1000000, gpu=False, landing=False):
+def fuse_package(data, revisit, max_points=0, gpu=False, landing=False):
     """(xyz float32, info): the delivered cloud of the loaded frames, with or without revisit correction.
 
     A package exported with revisit correction (``revisit_log_scale`` in its poses) already holds corrected depth:
@@ -314,7 +314,7 @@ def evaluate_package(
     path='onboard',
     poses=None,
     revisit=True,
-    max_points=1000000,
+    max_points=0,
     frames=None,
     gpu=True,
     verify=False,
@@ -336,8 +336,8 @@ def evaluate_package(
         raise ValueError('--run replaces --package and --poses: the offline run holds its own poses and depth')
     if run is None and package is None:
         raise ValueError('Give --package (or --run to the landing path)')
-    if max_points != 0 and not 4 <= max_points <= 1000000:
-        raise ValueError('max_points must be 0 (keep the 2 cm cloud) or 4..1000000, as the delivery export')
+    if max_points != 0 and max_points < 4:
+        raise ValueError('max_points must be 0 (every 2 cm voxel, as the delivery export) or at least 4')
     cloud_out = cloud_path(cloud_out)
     check_outputs(cloud_out)
     reference = Path(reference)
@@ -366,7 +366,7 @@ def evaluate_package(
         fusion=fusion,
         inputs=_inputs(data, package, run, pose_file, record, reference, verify),
         scope=(
-            'Delivered cloud (2 cm voxels, enlarged until at most max_points) of %s; %s; scored with the clean LiDAR '
+            'Delivered cloud (2 cm voxels, enlarged only if max_points is set) of %s; %s; scored with the clean LiDAR '
             'reference of the same recording, no registration. '
             'The reference is built from the same LIO poses, not an independent truth.'
             % (

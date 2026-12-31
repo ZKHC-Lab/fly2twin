@@ -196,6 +196,7 @@ class CaptureNodeTest(unittest.TestCase):
             "latest_odometry_wall_age_sec": None,
             "last_terminal": None,
             "session": {
+                "scene_id": "cs-saaaaaaaaaaaaaaaa-w0",
                 "received_images": 3,
                 "skipped_images": 0,
                 "selected_frames": 2,
@@ -217,6 +218,7 @@ class CaptureNodeTest(unittest.TestCase):
                 "last_auxiliary_error": "odometry: bad quaternion",
             },
         }
+        server["capture_advice"] = "未知：缺少图像对应的定位"
         message = assemble_diagnostics_array(state, server)
         input_status = next(
             status
@@ -225,6 +227,8 @@ class CaptureNodeTest(unittest.TestCase):
         )
         values = {item.key: item.value for item in input_status.values}
         self.assertEqual(values["aux_coverage"], "ci+ odom- depth+ tf+")
+        self.assertEqual(values["advice_scene"], server["session"]["scene_id"])
+        self.assertEqual(values["capture_advice"], server["capture_advice"])
         # Lost auxiliary samples include the per-frame pose source; the counts must reach the operator.
         self.assertEqual((values["auxiliary_errors"], values["auxiliary_dropped"], values["tf_dropped"],
                           values["last_auxiliary_error"]), ("2", "1", "0", "odometry: bad quaternion"))

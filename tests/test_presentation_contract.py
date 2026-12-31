@@ -65,6 +65,25 @@ def test_export_prefers_complete_sh_and_labels_dc_preview(scene_inputs):
     assert (out / 'preview.splat').stat().st_size == 64
 
 
+def test_custom_checkpoint_must_share_normalization(scene_inputs):
+    import torch
+
+    root, out, data = scene_inputs
+    ck = torch.load(root / 'train/final.pt', map_location='cpu', weights_only=True)
+    ck['config'].update(normalization_center=data['center'], meters_per_unit=1.)
+    ck['splats']['means'][0, 0] = 10.
+    alternate = root / 'alternate.pt'
+    torch.save(ck, alternate)
+    with pytest.raises(ValueError, match='normalization'):
+        export_scene(root, out, data, checkpoint_path=alternate)
+    assert not list(out.iterdir())
+    ck['config']['meters_per_unit'] = data['meters_per_unit']
+    torch.save(ck, alternate)
+    export_scene(root, out, data, checkpoint_path=alternate)
+    assert json.loads((out / 'scene.json').read_text())['checkpoint'] == str(alternate.resolve())
+    assert read_ply(out / 'gaussians.ply')['x'][0] == 21.
+
+
 def test_export_embeds_capture_intrinsics_and_actual_fov(scene_inputs):
     root, out, data = scene_inputs
     export_scene(root, out, data)

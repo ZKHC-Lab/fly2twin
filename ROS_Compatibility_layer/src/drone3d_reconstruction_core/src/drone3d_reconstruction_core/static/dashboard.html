@@ -80,6 +80,8 @@ button:disabled{opacity:.45;cursor:default}
       <h2>实时 RGB</h2>
       <img class="live" id="live-rgb" hidden alt="实时 RGB">
       <div class="live-label" id="live-rgb-label">等待流…</div>
+      <div class="live-label">实时采集方向 · 仅据位姿估计，不代表几何覆盖</div>
+      <div class="msg muted" id="capture-advice" role="status">未知：等待诊断</div>
     </div>
     <div>
       <h2>实时传感器深度</h2>
@@ -152,7 +154,17 @@ function runningActive(st){return !!st.worker_running_active || (st.running_wind
 function runningLabel(rw,active){if(rw!==undefined&&rw!==null&&typeof rw==="object"){if(rw.window_index!==undefined&&rw.window_index!==null)return "窗口 "+esc(rw.window_index); return "空闲"} if(active)return "窗口 "+esc(rw); if(rw===undefined||rw===null||rw===""||rw===0)return "空闲"; return "窗口 "+esc(rw)}
 function depthMetricsLabel(records){for(var i=(records||[]).length-1;i>=0;i--){var r=records[i]||{}; var dm=r.depth_metrics; if(dm&&typeof dm==="object"){if(dm.status==="unavailable")return "不可用: "+esc(dm.reason||r.depth_metrics_error||"计算失败"); if(dm.coverage!==undefined&&dm.abs_rel!==undefined&&dm.rmse!==undefined)return esc(dm.coverage)+" / "+esc(dm.abs_rel)+" / "+esc(dm.rmse)} if(r.depth_metrics_error)return "不可用: "+esc(r.depth_metrics_error)} return "无深度对照指标"}
 function g4Failed(g4s){return !!g4s&&(g4s.state==="error"||(g4s.exit_code!=null&&Number(g4s.exit_code)!==0))}
+var adviceTimer=null;
+function updateAdvice(text){
+ var label=$("capture-advice");
+ text=text||"未知：等待诊断";
+ if(label.textContent!==text)label.textContent=text;
+ label.className="msg "+(/^补拍/.test(text)?"warn":"muted");
+ clearTimeout(adviceTimer);
+ adviceTimer=setTimeout(function(){label.textContent="未知：网页状态过期";label.className="msg muted"},3000);
+}
 function updateStatus(compact,raw){var d=(raw&&typeof raw==="object")?raw:compact; state.status=compact||{}; state.diagnostics=raw||d||{}; var v=parseDiagValues(d); var rows=[];
+ updateAdvice(state.status.capture_advice);
  function row(a,b){rows.push("<tr><th>"+a+"</th><td class='mono'>"+b+"</td></tr>")}
  var eff=(d&&d.effective)||{}; var st=d||{};
  var rw=vget([st.running_window, v.running_window]);

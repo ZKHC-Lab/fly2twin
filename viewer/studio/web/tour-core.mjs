@@ -499,6 +499,39 @@ export function sampleTour(document, t) {
   };
 }
 
+// 俯视图：显示坐标 +X 向右，-Z 向上。按同一比例容纳整条路线和相机，
+// 不取场景原点或点云包围盒，避免远处孤点把可选的机位挤成一团。
+export function tourOverview(eyes, frames, camera, width, height, padding) {
+  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  function include([x, , z]) {
+    minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+    minZ = Math.min(minZ, z); maxZ = Math.max(maxZ, z);
+  }
+  eyes.forEach(include);
+  frames.forEach(frame => include(frame.camera.eye));
+  if (camera) include(camera.eye);
+  const ratio = Math.min((width - 2 * padding) / (maxX - minX || 1e-9),
+    (height - 2 * padding) / (maxZ - minZ || 1e-9));
+  const project = ([x, , z]) => [width / 2 + (x - (maxX + minX) / 2) * ratio,
+    height / 2 + (z - (maxZ + minZ) / 2) * ratio];
+  const dx = camera && camera.target[0] - camera.eye[0];
+  const dz = camera && camera.target[2] - camera.eye[2];
+  return {
+    captures: eyes.map(project), path: frames.map(frame => project(frame.camera.eye)),
+    position: camera ? project(camera.eye) : null,
+    heading: dx || dz ? Math.atan2(dz, dx) : null, // 垂直俯仰时没有水平朝向
+  };
+}
+
+export function pickWaypoint(points, x, y, radius) {
+  let index = -1;
+  points.forEach(([px, py], i) => {
+    const distance = Math.hypot(x - px, y - py);
+    if (distance < radius) { index = i; radius = distance; }
+  });
+  return index;
+}
+
 export function captureDistance(eye, captureViews) {
   const center = readPoint(eye, 'captureDistance 的 eye');
   if (captureViews === undefined || captureViews === null) return Infinity;

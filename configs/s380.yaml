@@ -31,7 +31,7 @@ depth:
   new_frames: 30
   overlap: 10
 fusion:
-  max_points: 300000
+  init_max_points: 300000  # 3DGS start cloud; the delivered cloud keeps every 2 cm voxel
   revisit: true
 train:
   seed: 42

@@ -138,16 +138,47 @@ def find_browser(explicit=None):
     return None
 
 
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:  # 别的用户的进程
+        return True
+    return True
+
+
+def _browser_alive(profile):
+    """还有浏览器在用这份配置吗：Chromium 的占用标记 SingletonLock 指向“主机名-进程号”。"""
+    try:
+        pid = os.readlink(profile / "SingletonLock").rpartition("-")[2]
+    except OSError:
+        return False
+    return not pid.isdigit() or _alive(int(pid))
+
+
+def sweep_profiles(profiles):
+    """删掉以前没来得及清的浏览器配置和日志：开它的工作台、用它的浏览器都退出了才删。"""
+    if os.name == "nt":  # 那里不能这样查进程，只靠正常关闭时清理
+        return
+    for path in profiles.glob("*-*"):
+        stamp = path.name.removesuffix(".log")
+        pid = stamp.partition("-")[0]
+        if not pid.isdigit() or _alive(int(pid)) or _browser_alive(profiles / stamp):
+            continue
+        if path.is_dir():
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            _cleanup([path])
+
+
 def launch_browser(browser, url):
     """独立配置启动一个可见浏览器，避免转发到用户已开的集显进程。"""
     stamp = f"{os.getpid()}-{time.time_ns()}"
     profiles = cache_root() / "profiles"
     profile = profiles / stamp
     profile.mkdir(parents=True, exist_ok=False)
-    for name in ("Cache", "Code Cache"):
-        target = profile / "Default" / name
-        if target.exists():
-            shutil.rmtree(target)
+    sweep_profiles(profiles)
     log_path = profiles / f"{stamp}.log"
     log = log_path.open("ab")
     command = [
@@ -168,9 +199,27 @@ def launch_browser(browser, url):
             stdin=subprocess.DEVNULL,
             start_new_session=os.name != "nt",
         )
+    except OSError:
+        shutil.rmtree(profile, ignore_errors=True)
+        raise
     finally:
         log.close()
     return process, profile, log_path
+
+
+def close_browser(process, profile):
+    """关掉 launch_browser 开的浏览器，删掉它的配置（一份几十到一百多 MB）；日志留到下次打开时清。"""
+    if process.poll() is None:
+        try:
+            process.terminate()
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+        except ProcessLookupError:
+            pass
+    if not _browser_alive(profile):
+        shutil.rmtree(profile, ignore_errors=True)
 
 
 def choose_layout(catalog, inputs, single=False, compare=False):
@@ -335,15 +384,8 @@ def open_viewer(args):
         httpd.server_close()
         # Only close the dedicated browser created above. A system browser opened by
         # webbrowser.open() can contain unrelated user tabs and is never touched.
-        if process is not None and process.poll() is None:
-            try:
-                process.terminate()
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=5)
-            except ProcessLookupError:
-                pass
+        if process is not None:
+            close_browser(process, profile)
         _cleanup([session_path, ready_path])
         if previous_term is not None:
             try:

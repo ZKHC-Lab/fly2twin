@@ -16,6 +16,44 @@ def _fundamental(xy):
     return cv2.findFundamentalMat(xy[:, :2], xy[:, 2:], cv2.FM_RANSAC, 1.0, 0.999, 10000)
 
 
+def _pair_bias(model, left, right, indices, batch):
+    """Estimate the part of XFeat's first-endpoint refinement that survives reversal."""
+    import torch
+
+    i, j = indices
+    if len(i) < 8:
+        return None
+    a, b = left['descriptors'][batch, i], right['descriptors'][batch, j]
+
+    def refine(x, y, scale):
+        logits = model.net.fine_matcher(torch.cat([x, y], dim=-1))
+        confident = (logits * 3).softmax(-1).amax(-1) > .25
+        offset = model.subpix_softmax2d(logits.reshape(-1, 8, 8))
+        return offset * scale[:, None], confident
+
+    forward, ok = refine(a, b, left['scales'][batch, i])
+    reverse, other = refine(b, a, right['scales'][batch, j])
+    both = (forward + reverse)[ok & other] * .5
+    # One vote per pair keeps memory bounded even for long flights.
+    return both.median(0).values.cpu().numpy() if len(both) >= 8 else None
+
+
+def _correct(chunks, matrices, retained_pairs, reserved, biases):
+    if not biases:
+        raise ValueError('No usable bidirectional XFeat matches for xfeat_debias')
+    bias = np.median(biases, axis=0)
+    if not np.isfinite(bias).all():
+        raise ValueError('Non-finite XFeat offset')
+    # The original fundamental matrix maps an uncorrected first endpoint.
+    undo = np.eye(3)
+    undo[:2, 2] = bias
+    for n, pair in enumerate(retained_pairs):
+        if tuple(pair) not in reserved:
+            chunks[n][:, :2] -= bias
+            matrices[n] = matrices[n] @ undo
+    return dict(bias_px=bias.tolist(), contributing_pairs=len(biases))
+
+
 def match(data, images, pairs, path, settings):
     import cv2
     import torch
@@ -46,6 +84,12 @@ def match(data, images, pairs, path, settings):
     raw = np.zeros(len(pairs), np.int64)
     inliers = np.zeros_like(raw)
     pending = deque()
+    debias = settings.get('xfeat_debias', False)
+    biases, reserved = [], set()
+    if debias and settings.get('ba_holdout'):
+        from .holdout import reserved_pairs
+
+        reserved = set(reserved_pairs(len(data['frame_ids'])))
 
     def collect(limit):
         while len(pending) > limit:
@@ -78,6 +122,10 @@ def match(data, images, pairs, path, settings):
             for b in range(len(selected)):
                 i = begin + b
                 xy = model.refine_matches(left, right, matches, b).cpu().numpy().astype(np.float32)
+                if debias and tuple(pairs[i]) not in reserved:
+                    bias = _pair_bias(model, left, right, matches[b], b)
+                    if bias is not None:
+                        biases.append(bias)
                 raw[i] = len(xy)
                 if len(xy) < 8:
                     continue
@@ -85,6 +133,9 @@ def match(data, images, pairs, path, settings):
             collect(4 * threads * batch_size)  # bounded queue: matches of at most a few batches in memory
         collect(0)
     retained = np.asarray(retained, np.int64)
+    diagnostics = {}
+    if debias:
+        diagnostics['debias'] = _correct(chunks, matrices, pairs[retained], reserved, biases)
     np.savez(
         path,
         frame_ids=data['frame_ids'],
@@ -104,5 +155,6 @@ def match(data, images, pairs, path, settings):
             retained_pairs=len(retained),
             raw_matches=int(raw.sum()),
             retained_inliers=int(inliers[retained].sum()),
+            **diagnostics,
         ),
     )

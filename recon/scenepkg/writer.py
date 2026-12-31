@@ -229,7 +229,13 @@ def _provenance(meta, rotated):
     uncertain = bool(meta.get('up_uncertain') or fit.get('up_uncertain') or coordinates.get('up_uncertain'))
     if fit:
         measured = fit.get('measured') is True
-        if 'assumed_median_speed_mps' in fit:
+        if fit.get('reference') == 'luma_imu':
+            detail = 'inertial scale from visual motion and LumaVIO IMU (unverified)'
+            text = '由视觉运动与手机惯性数据估算，未用独立长度核验'
+        elif fit.get('reference') == 'position_track':
+            detail = 'global scale fitted to synchronized camera positions (unverified sensor scale)'
+            text = '按同步相机位置拟合整体尺度，未独立验证传感器尺度'
+        elif 'assumed_median_speed_mps' in fit:
             detail = 'median walking speed %g m/s' % fit['assumed_median_speed_mps']
             text = '按走动中位速度 %g m/s 换算' % fit['assumed_median_speed_mps']
         elif 'assumed_median_camera_height_m' in fit:
@@ -244,7 +250,9 @@ def _provenance(meta, rotated):
     else:
         text = None
         scale = dict(measured=True, source='metric poses of the pose source (e.g. LIO); no scale assumption recorded')
-    if fit.get('up_from'):
+    if fit.get('inertial', {}).get('up_accepted'):
+        up_source = 'estimated from LumaVIO accelerometer and visual rotations'
+    elif fit.get('up_from'):
         up_source = 'estimated from images: %s' % fit['up_from']
     elif fit.get('plane_normal') is not None:
         up_source = 'estimated from images: fitted floor plane'

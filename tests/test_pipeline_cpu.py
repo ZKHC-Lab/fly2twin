@@ -67,6 +67,32 @@ def test_pipeline_fuse_and_cache(tmp_path):
         run(cfg, through='fuse')
 
 
+@pytest.mark.parametrize('blocks', [False, True])
+def test_auto_initialization_respects_training_limit_without_changing_delivery(tmp_path, blocks):
+    from recon.pipeline import run
+
+    cfg = scene(tmp_path, pytest.importorskip('cv2'))
+    cfg['fusion'] = dict(gpu=False)
+    original = run(cfg, through='fuse') / 'fuse'
+    cfg['fusion']['init_max_points'] = 'auto'
+    if blocks:
+        cfg['fusion'].update(init_block_size=1, init_block_overlap=0.1)
+    cfg['train'] = dict(max_gaussians=100)
+    auto = run(cfg, through='fuse') / 'fuse'
+    with np.load(original / 'initial.npz') as old, np.load(auto / 'initial.npz') as new:
+        for key in old.files:
+            np.testing.assert_array_equal(old[key], new[key])
+    info = json.loads((auto / 'report.json').read_text())['gaussian_init']
+    with np.load(auto / 'gaussian_init.npz') as result, np.load(original / 'gaussian_init.npz') as native:
+        if blocks:
+            assert info['mode'] == 'blocks' and len(info['blocks']) > 1
+            assert sum(b['budget'] for b in info['blocks']) == info['budget'] == 100
+        else:
+            assert info['native_points'] == len(native['points']) > info['budget'] == 100
+        assert 0 < info['split_cells'] == len(result['points']) - info['base_points']
+        assert 4 <= len(result['points']) == info['points'] <= 100
+
+
 def test_fuse_with_revisit_keeps_cache_scales_and_report_consistent(tmp_path):
     cv2 = pytest.importorskip('cv2')
     from recon.pipeline import run

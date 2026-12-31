@@ -411,6 +411,7 @@ class ContinuousWebNode:
                 "level": int(status.level),
                 "message": str(status.message),
                 "values": values,
+                "received_monotonic": time.monotonic(),
             }
             with self._diagnostics_lock:
                 self._diagnostics_by_name[str(status.name)] = item
@@ -553,10 +554,19 @@ class ContinuousWebNode:
             diagnostics_list = list(self._diagnostics_by_name.values())
         diagnostics_list.sort(key=lambda item: str(item.get("name", "")))
         status["diagnostics"] = diagnostics_list
+        # Only the active input may supply a hint. The generic diagnostics
+        # merge below is first-wins and retains inactive roles indefinitely.
+        status["capture_advice"] = "未知：未采集或诊断过期"
+        live_input = f"drone3d/capture/{status.get('role')}/input"
+        live_scene = f"cs-{status.get('session_id')}-w{status.get('window_index')}"
         worker_running_active = False
         for item in diagnostics_list:
             if not isinstance(item, dict):
                 continue
+            if (item.get("name") == live_input and status.get("state") == "RUNNING"
+                    and time.monotonic() - item["received_monotonic"] <= 2.5
+                    and item["values"].get("advice_scene") == live_scene):
+                status["capture_advice"] = item["values"].get("capture_advice", "")[:256]
             if item.get("name") == "drone3d/session/worker":
                 try:
                     worker_window = int(

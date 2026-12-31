@@ -28,9 +28,12 @@ def test_train_stage_resumes_from_its_checkpoint(tmp_path, monkeypatch):
         cfg = phone_scene.config(tmp_path, video, cache)
         cfg['output'] = str(tmp_path / name)
         cfg['train'].update(steps=600, checkpoint_every=200, loader_workers=2)
+        if name == 'resumed':
+            cfg['train']['debug_save_every'] = 150
         return cfg
 
     whole = run(config('whole'), through='train')
+    assert not (whole / 'train/debug').exists()
     render, calls = training.render, [0]
 
     def failing(*args, **kwargs):
@@ -45,12 +48,18 @@ def test_train_stage_resumes_from_its_checkpoint(tmp_path, monkeypatch):
     stopped = next((tmp_path / 'resumed').glob('*/train'))
     saved = torch.load(stopped / 'checkpoint.pt', map_location='cpu', weights_only=False)
     assert saved['step'] == 400 and not (stopped / 'complete.json').exists()
+    assert (stopped / 'debug/step_000450.pt').exists()
     monkeypatch.setattr(training, 'render', render)
     resumed = run(config('resumed'), through='train')
     stats = json.loads((resumed / 'train/train_stats.json').read_text())
     assert stats['resumed_from_step'] == 400 and stats['completed_steps'] == 600
     assert not (resumed / 'train/checkpoint.pt').exists()
     assert 'checkpoint.pt' not in json.loads((resumed / 'train/complete.json').read_text())['outputs']
+    assert sorted(p.name for p in (resumed / 'train/debug').iterdir()) == [f'step_{i:06d}.pt' for i in (150, 300, 450)]
+    snapshot = torch.load(resumed / 'train/debug/step_000450.pt', map_location='cpu', weights_only=False)
+    assert snapshot['stats']['completed_steps'] == 450 and snapshot['stats']['resumed_from_step'] == 400
+    assert set(snapshot) == {'splats', 'pose', 'affine', 'config', 'stats'}
+    assert len(snapshot['splats']['means']) == snapshot['stats']['final_gaussians']
     # The same frames in the same order; the splats differ only by GPU summation order.
     with np.load(whole / 'train/train_visits.npz') as a, np.load(resumed / 'train/train_visits.npz') as b:
         np.testing.assert_array_equal(a['visits'], b['visits'])
@@ -84,9 +93,10 @@ def test_frames_cached_on_the_gpu_are_the_loaders(tmp_path, monkeypatch):
     for name, gb in (('off', 0), ('on', 1)):
         cfg = phone_scene.config(tmp_path, video, cache)
         cfg['output'] = str(tmp_path / name)
-        cfg['train'].update(steps=120, checkpoint_every=0, loader_workers=2, gpu_cache_gb=gb)
+        cfg['train'].update(steps=120, checkpoint_every=0, loader_workers=2, gpu_cache_gb=gb, debug_save_every=60)
         seen.clear()
         root = run(cfg, through='train')
+        assert (root / 'train/debug/step_000060.pt').exists() and not (root / 'train/debug/step_000120.pt').exists()
         runs[name] = list(seen)
         stats = json.loads((root / 'train/train_stats.json').read_text())
         assert stats['gpu_cache_gb'] == gb and (stats['gpu_cached_frames'] > 0) == (gb > 0)

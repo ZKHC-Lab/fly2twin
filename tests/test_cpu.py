@@ -211,8 +211,31 @@ def test_log_depth_loss_sees_a_rescaled_frame_and_pearson_does_not():
     assert bool((shrunk.grad[mask] < 0).all()) and float(shrunk.grad[~mask].abs().sum()) == 0  # pushes the depth back out
     base = dict(manifest='m.json', output='out', pose=dict(metric=dict(camera_height_m=1.4)))
     validate(dict(base, train=dict(depth_loss='pearson')))
-    with pytest.raises(ValueError, match='train.depth_loss must be log or pearson'):
+    validate(dict(base, train=dict(depth_loss='surface')))
+    with pytest.raises(ValueError, match='train.depth_loss must be log, pearson or surface'):
         validate(dict(base, train=dict(depth_loss='l2')))
+
+
+def test_surface_depth_penalizes_front_and_preserves_edges_and_holes():
+    torch = pytest.importorskip('torch')
+    from recon.gaussian.losses import surface_depth
+
+    # Same absolute log residual on opposite sides. A discontinuity in the prior must not become a slope target.
+    prior = torch.tensor([[2., 8., float('nan')]])
+    rendered = torch.tensor([[1., 16., 5.]], requires_grad=True)
+    mask = torch.ones_like(prior, dtype=torch.bool)
+    loss = surface_depth(rendered, prior, mask)
+    assert float(loss) == pytest.approx(np.log(2) + np.log(1.8) / 2)
+    loss.backward()
+    assert torch.isfinite(rendered.grad).all() and rendered.grad[0, 2] == 0
+    assert rendered.grad[0, 0] < 0 < rendered.grad[0, 1]
+    assert surface_depth(rendered, prior, ~mask).item() == 0
+    plane = torch.ones(2, 3)
+    ridge = plane.clone()
+    ridge[:, 1] *= 2
+    base = surface_depth(ridge, plane, plane.bool()).item()
+    assert base == pytest.approx(np.log(2) * (1 / 3 + 0.5 * 4 / 7))
+    assert surface_depth(ridge.T * 10, plane.T * 10, plane.T.bool()).item() == pytest.approx(base)
 
 
 def test_poses_without_a_unit_need_an_assumed_scale():

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { generateTour, validateTour, sampleTour, captureDistance } from '../web/tour-core.mjs';
+import { generateTour, validateTour, sampleTour, captureDistance, tourOverview, pickWaypoint } from '../web/tour-core.mjs';
 
 const K = [[600, 0, 320], [0, 600, 240], [0, 0, 1]];
 const calibrated = { kind: 'calibrated', K, resolution: [640, 480] };
@@ -26,6 +26,30 @@ const forwardOf = (pose) => {
   const d = subtract(pose.target, pose.eye);
   return d.map((v) => v / vecLength(d));
 };
+
+test('俯视按 X、Z 等比容纳采集路线、编辑路径和镜头，点选使用相同坐标', () => {
+  const base = 1e6;
+  const eyes = [[base, 99, 10], [base + 10, 0, 0]];
+  const current = { eye: [base + 20, 1, 0], target: [base + 20, 1, -1] };
+  const map = tourOverview(eyes, [{camera:{eye:[base + 5, -100, 10]}}], current, 220, 120, 10);
+  assert.deepEqual(map.captures, [[10, 110], [110, 10]]);
+  assert.deepEqual(map.path, [[60, 110]]);
+  assert.deepEqual(map.position, [210, 10]);
+  assert.equal(map.heading, -Math.PI / 2);
+  assert.equal(pickWaypoint(map.captures, 109, 13, 8), 1);
+  assert.equal(pickWaypoint(map.captures, 70, 13, 8), -1);
+  assert.equal(pickWaypoint([[1, 0], [2, 0]], 1.9, 0, 8), 1);
+});
+
+test('没有路线、竖直俯视、重复机位时不虚构航向或机位', () => {
+  const empty = tourOverview([], [], null, 320, 164, 16);
+  assert.deepEqual(empty, {captures: [], path: [], position: null, heading: null});
+  const c = {eye:[4, 5, 6], target:[4, 0, 6]};
+  const map = tourOverview([c.eye, c.eye], [], c, 320, 164, 16);
+  assert.deepEqual(map.captures, [[160, 82], [160, 82]]);
+  assert.deepEqual(map.position, [160, 82]);
+  assert.equal(map.heading, null);
+});
 
 // ---------------------------------------------------------------------------
 // capture：真实输入路径、弧长时序、纯旋转与单帧退化

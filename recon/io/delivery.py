@@ -26,6 +26,10 @@ def landing_ba(package, meta):
         poses = ba.get('poses', '')
         if poses not in ba.get('hashes', {}) or digest(Path(package) / poses) != ba['hashes'][poses]:
             raise ValueError(f'{poses} does not match onboard_ba/record.json')
+        # A completed quality check can explicitly reject the candidate. Older
+        # diagnostics alone (coverage, in-sample residual) remain informational.
+        if not (ba.get('quality_checks') or {}).get('holdout_accepted', True):
+            return None
         return ba if ba.get('completed') else None
     ba = meta.get('onboard_ba')
     return ba if ba and ba.get('completed') else None

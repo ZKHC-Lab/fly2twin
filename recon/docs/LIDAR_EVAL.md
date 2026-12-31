@@ -70,7 +70,7 @@ recon lidar-reference --bag recording.bag --out calibrated.npz \
 
 ## 交付包评测：机载与落地精修两条路径
 
-给机载交付包（`drone3d_onboard.export` 的输出）出一份带输入摘要的距离结果，各一条命令。每帧属于哪个窗口，按 manifest 里 `frames[].source_frame_id` 对窗口文件的 `frame_ids` 查（源帧号不等于包里的行号：没有位姿的帧不进包，但占一个源帧号）。点云不用读 `cloud.ply`，而是从包里的逐帧深度（`cache/depth_m.npy`、`cache/good.npy`）、位姿和窗口文件重新融合，融合与机载导出是同一个函数（`recon_core.fusion.colored_cloud`，2 cm 体素，点数超过上限时放大体素，上限默认 1000000）。不加回访修正时，融合出的点和包里的 `cloud.ply` 逐位相同（office_gs_01 的包实测）。颜色不参与距离，所以不读图像。
+给机载交付包（`drone3d_onboard.export` 的输出）出一份带输入摘要的距离结果，各一条命令。每帧属于哪个窗口，按 manifest 里 `frames[].source_frame_id` 对窗口文件的 `frame_ids` 查（源帧号不等于包里的行号：没有位姿的帧不进包，但占一个源帧号）。点云不用读 `cloud.ply`，而是从包里的逐帧深度（`cache/depth_m.npy`、`cache/good.npy`）、位姿和窗口文件重新融合，融合与机载导出是同一个函数（`recon_core.fusion.colored_cloud`，2 cm 体素，默认不设点数上限，和导出一样）。不加回访修正时，融合出的点和包里的 `cloud.ply` 逐位相同（office_gs_01 的包实测，当时导出和评测都限 1000000 点；2026-12-21 以前导出的包要逐位对上，评测时加 `--max-points 1000000`）。颜色不参与距离，所以不读图像。
 
 ```bash
 # 机载：包里的激光惯导位姿；回访修正（recon_core.revisit）在这里解，和导出默认一样
@@ -82,7 +82,7 @@ recon lidar-landing --package <交付包> --poses cameras.npz --reference refere
 recon lidar-landing --run <运行目录> --reference reference.npz --out offline.json
 ```
 
-共用选项：`--no-revisit` 不做回访修正；`--max-points` 点数上限（默认 1000000，和导出一样；0 表示不放大体素，评测 2 cm 点云）；`--frames` 只用这些帧（`.npy` 或带 `frame_ids` 的 `.npz`）；`--cpu` 用 NumPy 做多视一致性检查（机载端的做法），不加则用 GPU 版本（决策与 NumPy 版相同，见 `recon/fusion/gpu.py`）；`--verify-package` 先按 manifest 里的哈希检查包内全部文件；`--cloud-out` 另存被评测的点云。`--poses` 的文件要有 `frame_ids` 和 `c2w`，按帧号对应包里的帧，缺帧报错；位姿不是有限数的帧和没有窗口归属的帧会被丢掉并记在结果里。
+共用选项：`--no-revisit` 不做回访修正；`--max-points` 点数上限（默认 0，即不设上限，评测全部 2 cm 体素点，和导出一样；给正数时放大体素直到不超过该点数；2026-12-21 以前默认 1000000）；`--frames` 只用这些帧（`.npy` 或带 `frame_ids` 的 `.npz`）；`--cpu` 用 NumPy 做多视一致性检查（机载端的做法），不加则用 GPU 版本（决策与 NumPy 版相同，见 `recon/fusion/gpu.py`）；`--verify-package` 先按 manifest 里的哈希检查包内全部文件；`--cloud-out` 另存被评测的点云。`--poses` 的文件要有 `frame_ids` 和 `c2w`，按帧号对应包里的帧，缺帧报错；位姿不是有限数的帧和没有窗口归属的帧会被丢掉并记在结果里。
 
 `--run` 与 `--package`、`--poses` 互斥：读取运行目录的深度缓存、相机和训练帧集合，内参按 `recon.pipeline.fuse` 的做法缩放到深度图尺寸。自行推理用本地 `depth/windows.json`；用了外部深度缓存时读 `depth/source.json` 所指文件夹里的窗口表（摘要仍记为 `depth/windows.json`）。若 `fuse/scales.npz` 含 `revisit_log_scale`，按训练帧顺序取出对应值，先撤销旧倍率。`--no-revisit` 到此为止，默认按本次帧集和位姿重解。深度、窗口和尺度方法都可能与交付包不同，两条落地做法的数字不能互相替代。
 

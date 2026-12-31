@@ -9,13 +9,16 @@
 // 文档坐标是显示坐标（Y-up，右手 GL），keyframes[].t 是秒（tour-core 的约定）。
 // 距离与采集相机同一坐标系，单位是场景单位，不是米；它只表示位移，不代表该处被观测到。
 
-import { generateTour, validateTour, sampleTour, captureDistance } from './tour-core.mjs';
+import { generateTour, validateTour, sampleTour, tourOverview, pickWaypoint } from './tour-core.mjs';
 
 const SCHEMA = 'viewer-tour/v1';
 const SPACE = 'display-y-up';
 const SIDES = ['left', 'right'];
 const MAX_DURATION = 3600;
 const MIN_DURATION = 0.2;
+const MAP_WIDTH = 320, MAP_HEIGHT = 164;
+const PAGE_SIZE = 6;
+const NO_VIEWS = [];
 
 // 类型名沿用 tour-core 的 kind；track 只是对外的别名。
 const KINDS = [
@@ -26,7 +29,7 @@ const KINDS = [
   ['formula', '数学曲线'],
 ];
 const KIND_LABEL = Object.fromEntries(KINDS);
-KIND_LABEL.manual = '手动关键帧';
+KIND_LABEL.manual = '自制路径';
 KIND_LABEL.custom = '自定义路径';
 const KIND_ALIAS = { track: 'capture', path: 'capture', sides: 'offset', math: 'formula', random: 'explore', circle: 'orbit' };
 
@@ -223,7 +226,11 @@ export function createTourPanel(container, host, options) {
   let lastDist = 0;
   let manualAt = -1e9; // 首次人工操作不能被 400ms 去抖吞掉
   let errorTimer = 0;
-  let listSignature = '';
+  let page = 0;
+  let captureIndex = 0;
+  let overview = null;
+  let zoom = 1, panX = 0, panY = 0;
+  let rendered = null;
   const kept = new Map();       // 场景 key -> 该场景最近一条路径；只保留，不自动套用
 
   const ui = build();
@@ -245,16 +252,18 @@ export function createTourPanel(container, host, options) {
     }
   }
 
-  function normalizeViews(raw) {
-    const list = Array.isArray(raw) ? raw : [];
-    const eyes = [];
+  function normalizeViews(list) {
+    const views = [], captureViews = [];
     for (const view of list) {
       let point = null;
       if (Array.isArray(view)) point = vec3(view);
       else if (view && typeof view === 'object') point = vec3(view.eye) || vec3(view.position) || vec3(view.center);
-      if (point) eyes.push(point);
+      if (point) {
+        views.push(point);
+        captureViews.push(view);
+      }
     }
-    return eyes;
+    return { rawViews: list, captureViews, views, spacing: viewSpacing(views) };
   }
 
   // 采集相机的典型间距：只用于判断“离采集位置远不远”，不是几何真值。
@@ -285,19 +294,20 @@ export function createTourPanel(container, host, options) {
       return snapshot;
     }
     const key = sceneKeyOf(current.asset);
-    const views = normalizeViews(current.captureViews);
-    const reuse = snapshot && snapshot.key === key && snapshot.captureViews === current.captureViews;
     const reported = SIDES.includes(current.side) ? current.side
       : SIDES.includes(explicitSide) ? explicitSide : side;
+    const list = Array.isArray(current.captureViews) && current.captureViews.length ? current.captureViews : NO_VIEWS;
+    const reuse = snapshot && snapshot.key === key && snapshot.side === reported && snapshot.rawViews === list;
+    if (!reuse) {
+      captureIndex = 0;
+      zoom = 1; panX = panY = 0;
+    }
     snapshot = {
+      ...(reuse ? snapshot : normalizeViews(list)),
       key,
       label: sceneLabelOf(current.asset),
-      rawCamera: current.camera,
       camera: readHostCamera(current.camera),
-      captureViews: Array.isArray(current.captureViews) ? current.captureViews : [],
       bounds: current.bounds,
-      views: reuse ? snapshot.views : views,
-      spacing: reuse ? snapshot.spacing : viewSpacing(views),
       side: reported,
     };
     // 读到的这一侧就是接下来写的那一侧。
@@ -305,37 +315,30 @@ export function createTourPanel(container, host, options) {
     return snapshot;
   }
 
-  function handleSceneChange(before, after) {
-    const wasPlaying = playing;
-    if (wasPlaying) stopPlay();
-    let staleNow = false;
-    if (tour && tour.scene && tour.scene.key && tour.scene.key !== after && snapshot && tour.side === snapshot.side) {
-      // 旧路径不套新场景：只标记，等用户或 AI 显式载入。
+  // 主窗口切换操作栏、加载完相机或移动镜头时调用。只读，不把旧镜头写回视口。
+  function refresh() {
+    refreshSnapshot();
+    if (rendered?.key !== snapshot?.key || rendered?.side !== snapshot?.side) {
+      stopPlay();
       lastPose = null;
-      staleNow = true;
+      if (snapshot && tour?.scene?.key === snapshot.key) tour.side = side;
+      notify('tour-scene-change', { before: rendered?.key, after: snapshot?.key, side,
+        label: snapshot?.label, stale: isStale(), kept: kept.has(snapshot?.key) });
+    } else if (rendered?.views === snapshot?.views && !!rendered?.camera === !!snapshot?.camera) {
+      renderMeta();
+      return;
     }
-    notify('tour-scene-change', {
-      before,
-      after,
-      label: snapshot ? snapshot.label : '',
-      stale: staleNow,
-      kept: kept.has(after),
-    });
     render();
-    if (staleNow) showNote(`已换到「${snapshot ? snapshot.label : '新场景'}」：当前路径属于其他场景，已停住，不套用。`, 'warn');
   }
 
-  function sceneKeyForSide(sideId) {
-    if (snapshot && snapshot.side === sideId) return snapshot.key;
-    const current = readCurrent(sideId);
-    return current ? sceneKeyOf(current.asset) : '';
-  }
-
-  // 只看路径自己那一侧的场景，切到另一侧不会误判旧路径。
   function isStale() {
-    if (!tour || !tour.scene || !tour.scene.key) return false;
-    const key = sceneKeyForSide(SIDES.includes(tour.side) ? tour.side : side);
-    return !!key && key !== tour.scene.key;
+    return !!tour && (!snapshot || tour.side !== side || tour.scene?.key !== snapshot.key);
+  }
+
+  function requirePath() {
+    if (!tour) fail('empty', '还没有路径。');
+    refreshSnapshot(side);
+    if (isStale()) fail('stale', '当前路径属于其他场景，不能在此使用。');
   }
 
   function hasViews() {
@@ -344,7 +347,7 @@ export function createTourPanel(container, host, options) {
 
   // 最近采集相机：只表示“离采集位置多远”，不代表该处被观测到。
   function nearestView() {
-    const pose = playing && lastPose ? lastPose : snapshot && snapshot.camera ? snapshot.camera : lastPose;
+    const pose = playing && lastPose ? lastPose : snapshot?.camera;
     if (!pose || !snapshot || !snapshot.views.length) return { distance: null, index: null };
     const eye = pose.eye || pose;
     let best = Infinity;
@@ -356,14 +359,7 @@ export function createTourPanel(container, host, options) {
         index = i;
       }
     }
-    let value = best === Infinity ? null : best;
-    try {
-      const core = captureDistance(eye, snapshot.captureViews);
-      if (finite(core) && core !== Infinity) value = core;
-    } catch {
-      /* 采集相机格式异常时退回自算值 */
-    }
-    return { distance: value, index: index >= 0 ? index : null };
+    return { distance: finite(best) ? best : null, index: index >= 0 ? index : null };
   }
 
   // 只是“离采集位置远近”，不要读成覆盖率，更不能当作几何真值。
@@ -392,10 +388,11 @@ export function createTourPanel(container, host, options) {
       applying = false;
     }
     lastPose = pose;
+    if (snapshot) snapshot.camera = pose;
   }
 
   function applyAt(seconds) {
-    if (!tour) return;
+    requirePath();
     let pose;
     try {
       pose = sampleTour(tour, clamp(seconds, 0, tour.duration));
@@ -406,8 +403,8 @@ export function createTourPanel(container, host, options) {
   }
 
   function startPlay(from, origin) {
-    if (!tour) fail('empty', '还没有路径，先生成或添加关键帧。');
-    if (isStale()) fail('stale', '当前路径属于其他场景，先重置或载入本场景的路径。');
+    requirePath();
+    if (tour.keyframes.length < 2) fail('too-short', '添加第二个路径点后才能播放。');
     if (from !== undefined && finite(from)) time = clamp(from, 0, tour.duration);
     if (time >= tour.duration - 1e-6) time = 0;
     playing = true;
@@ -461,9 +458,10 @@ export function createTourPanel(container, host, options) {
     if (now - lastUi > 60) {
       lastUi = now;
       renderTime();
+      renderMap();
       if (now - lastDist > 240) {
         lastDist = now;
-        renderMeta();
+        renderDistance();
       }
     }
     rafId = requestAnimationFrame(tick);
@@ -479,7 +477,7 @@ export function createTourPanel(container, host, options) {
     return null;
   }
 
-  // 统一入口：场景检查 -> 校验 -> 采纳 -> 保留 -> 应用首帧。
+  // 统一入口：场景检查 -> 校验 -> 写入视口 -> 采纳并保留。
   function setDoc(input, from, flags) {
     const opts = flags || {};
     if (typeof input === 'string') {
@@ -494,9 +492,10 @@ export function createTourPanel(container, host, options) {
     if (!Array.isArray(raw.keyframes) || raw.keyframes.length === 0) {
       fail('invalid-tour', '路径文档缺少 keyframes（数组且至少一帧）。');
     }
-    const wantedSide = SIDES.includes(raw.side) ? raw.side : SIDES.includes(opts.side) ? opts.side : undefined;
+    const wantedSide = SIDES.includes(opts.side) ? opts.side : SIDES.includes(raw.side) ? raw.side : undefined;
     refreshSnapshot(wantedSide);
-    const currentKey = snapshot ? snapshot.key : '';
+    if (!snapshot?.key || !snapshot.camera) fail('not-ready', '视口还没有可用的场景和相机。');
+    const currentKey = snapshot.key;
     const declared = raw.scene && typeof raw.scene === 'object' ? raw.scene.key : undefined;
     if (declared && currentKey && declared !== currentKey) {
       notify('tour-stale-guard', { reason: 'scene-mismatch', declared, current: currentKey }, opts.origin);
@@ -504,21 +503,25 @@ export function createTourPanel(container, host, options) {
     }
     const candidate = { ...raw, keyframes: raw.keyframes };
     if (raw.scene && typeof raw.scene === 'object') candidate.scene = { ...raw.scene };
-    if (!candidate.scene && currentKey) candidate.scene = { key: currentKey, label: snapshot.label };
+    if (!declared) candidate.scene = { key: currentKey, label: snapshot.label };
     // 写入的侧必须与刚才读取、校验场景的侧一致，避免左读右写。
-    candidate.side = snapshot && SIDES.includes(snapshot.side) ? snapshot.side
-      : SIDES.includes(candidate.side) ? candidate.side : side;
+    candidate.side = snapshot.side;
     candidate.loop = candidate.loop !== false;
     candidate.title = typeof candidate.title === 'string' && candidate.title ? candidate.title : KIND_LABEL[candidate.kind] || '自定义路径';
     candidate.id = typeof candidate.id === 'string' && candidate.id ? candidate.id : nextId('tour');
     candidate.createdAt = typeof candidate.createdAt === 'string' ? candidate.createdAt : new Date().toISOString();
-    tour = validateDoc(candidate);
+    const next = validateDoc(candidate);
+    const nextTime = clamp(opts.time ?? 0, 0, next.duration);
+    // 先试写镜头。载入失败不能把用户之前编辑的路径覆盖掉。
+    pushPose(sampleTour(next, nextTime), next.side);
+    stopPlay();
+    tour = next;
     source = from || 'kept';
     side = SIDES.includes(tour.side) ? tour.side : side;
     loop = tour.loop !== false;
-    time = opts.keepTime ? clamp(time, 0, tour.duration) : 0;
+    time = nextTime;
+    page = Math.floor((opts.index ?? 0) / PAGE_SIZE);
     if (tour.scene && tour.scene.key) kept.set(tour.scene.key, tour);
-    applyAt(time);
     render();
     return ok({ keyframes: tour.keyframes.length, duration: round(tour.duration) });
   }
@@ -532,20 +535,20 @@ export function createTourPanel(container, host, options) {
     refreshSnapshot(wanted);
     if (!snapshot || !snapshot.camera) fail('not-ready', '视口还没有可用的相机，等场景载入后再生成。');
     const duration = numberArg(args.duration);
-    if (duration !== undefined && !(duration > 0 && duration <= MAX_DURATION)) {
+    if (duration !== undefined && !(duration >= MIN_DURATION && duration <= MAX_DURATION)) {
       fail('invalid-args', `时长必须在 ${MIN_DURATION}–${MAX_DURATION} 秒之间。`);
     }
     const coreOptions = {
       camera: toCorePose(snapshot.camera),
       captureViews: snapshot.captureViews,
       bounds: snapshot.bounds,
-      duration: duration === undefined ? (tour && tour.duration ? tour.duration : undefined) : duration,
+      duration: duration ?? (isStale() ? undefined : tour?.duration || undefined),
       offset: numberArg(args.offset) ?? numberArg(ui.offset.value),
       radius: numberArg(args.radius) ?? numberArg(ui.radius.value),
       seed: numberArg(args.seed) ?? (ui.seed.value === '' ? undefined : Number(ui.seed.value)),
       samples: numberArg(args.samples) ?? (ui.samples.value === '' ? undefined : Number(ui.samples.value)),
     };
-    if (coreOptions.offset !== undefined && coreOptions.offset === 0) {
+    if (kind === 'offset' && coreOptions.offset === 0) {
       fail('invalid-args', '侧向偏离为 0 时路径仍贴着采集中心；要给非零的偏离距离。');
     }
     if (kind === 'formula') coreOptions.formula = readFormula(args);
@@ -621,44 +624,66 @@ export function createTourPanel(container, host, options) {
     if (spec.parameters && typeof spec.parameters === 'object') ui.fParams.value = JSON.stringify(spec.parameters);
   }
 
-  function addKeyframe(atSeconds, origin, explicitSide) {
-    if (isStale()) fail('stale', '当前路径属于其他场景，先重置或载入本场景的路径。');
-    // 新建路径时用当前活动栏；编辑已有路径时用路径所属栏。读哪侧就写哪侧。
-    if (!tour) refreshSnapshot(SIDES.includes(explicitSide) ? explicitSide : undefined);
-    else refreshSnapshot(SIDES.includes(explicitSide) ? explicitSide : tour.side);
-    if (!snapshot || !snapshot.camera) fail('not-ready', '视口还没有可用的相机。');
-    const pose = toCorePose(snapshot.camera);
-    const t = atSeconds === undefined ? time : clamp(atSeconds, 0, tour ? tour.duration : 8);
-    if (!tour) {
-      const first = { schema: SCHEMA, space: SPACE, kind: 'manual', title: KIND_LABEL.manual, side, loop, duration: 8, keyframes: [{ t: 0, camera: pose }] };
-      setDoc(first, 'edited', { origin });
-      notify('tour-keyframe', { op: 'add', keyframes: tour.keyframes.length, time: 0 }, origin);
-      return ok({ keyframes: tour.keyframes.length });
+  function capturePose(index) {
+    if (!Number.isInteger(index) || !snapshot?.views[index]) fail('no-capture', '没有这个采集点。');
+    const raw = snapshot.captureViews[index];
+    const pose = readHostCamera(raw);
+    if (pose) {
+      if (!raw.projection && !raw.K && !raw.fovY) pose.projection = snapshot.camera.projection;
+      return pose;
     }
-    const frames = tour.keyframes.map((frame) => ({ t: frame.t, camera: frame.camera }));
-    const near = frames.findIndex((frame) => Math.abs(frame.t - t) < 0.05);
-    let op = 'add';
-    if (near >= 0) {
-      frames[near] = { t: frames[near].t, camera: pose };
-      op = 'replace';
-    } else {
-      frames.push({ t, camera: pose });
-      frames.sort((a, b) => a.t - b.t);
-    }
-    setDoc({ ...tour, side, keyframes: frames }, 'edited', { keepTime: true, origin });
-    notify('tour-keyframe', { op, keyframes: tour.keyframes.length, time: round(t) }, origin);
-    return ok({ keyframes: tour.keyframes.length, time: round(t) });
+    // 只有位置时平移当前镜头，不冒充原始相机朝向。
+    const eye = snapshot.views[index], current = snapshot.camera;
+    return { ...current, eye, target: eye.map((v, i) => v + current.target[i] - current.eye[i]) };
   }
 
-  function removeKeyframe(indexOrTime, origin) {
-    if (!tour) fail('empty', '还没有路径。');
-    if (isStale()) fail('stale', '当前路径属于其他场景，先重置或载入本场景的路径。');
+  function locateCapture(index, origin) {
+    refreshSnapshot(side);
+    if (!snapshot?.camera) fail('not-ready', '视口还没有可用的相机。');
+    pushPose(capturePose(index), side);
+    stopPlay();
+    captureIndex = index;
+    render();
+    notify('tour-capture', { side, index, frame_id: snapshot.captureViews[index].frame_id }, origin);
+    return ok({ index });
+  }
+
+  function addKeyframe(args, origin) {
+    refreshSnapshot(args.side ?? (tour ? side : undefined));
+    if (!snapshot?.camera) fail('not-ready', '视口还没有可用的相机。');
+    if (isStale() && !args.fresh) fail('stale', '当前路径属于其他场景。');
+    const doc = !tour || isStale()
+      ? { schema: SCHEMA, space: SPACE, kind: 'manual', title: KIND_LABEL.manual, side, loop, duration: 2, keyframes: [] }
+      : tour;
+    const camera = args.capture === undefined ? toCorePose(snapshot.camera) : capturePose(args.capture);
+    const frames = [...doc.keyframes];
+    const last = frames.at(-1);
+    // “加入”始终追加，不按播放头附近的时间覆盖已有路径点。替换必须指定下标或精确时间。
+    let t = last ? (last.t < doc.duration ? doc.duration : last.t + 2) : 0;
+    if (args.t !== undefined) {
+      t = numberArg(args.t);
+      if (t === undefined || t < 0 || (!last && t !== 0)) fail('invalid-args', '路径点时间无效，首点必须是 0 秒。');
+    }
+    if (args.index !== undefined) {
+      if (!Number.isInteger(args.index) || !frames[args.index]) fail('invalid-args', '路径点下标越界。');
+      t = frames[args.index].t;
+    }
+    if (t > MAX_DURATION) fail('invalid-args', '达到路径时长上限，请先缩短总时长。');
+    let index = frames.findIndex(frame => frame.t >= t);
+    if (index < 0) index = frames.length;
+    const replace = frames[index]?.t === t;
+    frames.splice(index, replace ? 1 : 0, { t, camera });
+    const result = setDoc({ ...doc, duration: Math.max(doc.duration, t), keyframes: frames }, 'edited', { time: t, index });
+    notify('tour-keyframe', { side, op: replace ? 'replace' : 'add', index, keyframes: frames.length, time: round(t) }, origin);
+    return { ...result, time: round(t) };
+  }
+
+  function removeKeyframe(args, origin) {
+    requirePath();
     const frames = tour.keyframes.map((frame) => ({ t: frame.t, camera: frame.camera }));
-    let index = -1;
-    if (typeof indexOrTime === 'number' && Number.isInteger(indexOrTime) && indexOrTime >= 0 && indexOrTime < frames.length) {
-      index = indexOrTime;
-    } else {
-      const target = finite(indexOrTime) ? indexOrTime : time;
+    let index = numberArg(args.index);
+    if (args.index === undefined) {
+      const target = numberArg(args.t) ?? time;
       let best = Infinity;
       frames.forEach((frame, i) => {
         const d = Math.abs(frame.t - target);
@@ -668,10 +693,11 @@ export function createTourPanel(container, host, options) {
         }
       });
     }
-    if (index < 0 || index >= frames.length) fail('invalid-args', '没有可移除的关键帧。');
+    if (!Number.isInteger(index) || !frames[index]) fail('invalid-args', '没有可移除的关键帧。');
     const removedT = frames[index].t;
     frames.splice(index, 1);
     if (!frames.length) {
+      stopPlay();
       tour = null;
       source = 'empty';
       time = 0;
@@ -683,46 +709,40 @@ export function createTourPanel(container, host, options) {
     // 首帧必须 t=0：把整条时间轴前移。
     const shift = frames[0].t;
     if (shift > 0) for (const frame of frames) frame.t = Math.max(0, frame.t - shift);
-    setDoc({ ...tour, keyframes: frames }, 'edited', { keepTime: true, origin });
+    index = Math.min(index, frames.length - 1);
+    const duration = frames.length > 1 ? frames.at(-1).t : tour.duration;
+    setDoc({ ...tour, duration, keyframes: frames }, 'edited', { time: frames[index].t, index });
     notify('tour-keyframe', { op: 'remove', keyframes: tour.keyframes.length, time: round(removedT) }, origin);
     return ok({ keyframes: tour.keyframes.length });
   }
 
   function setDuration(next, origin) {
-    if (!tour) fail('empty', '先有路径再改时长。');
-    if (isStale()) fail('stale', '当前路径属于其他场景，先重置或载入本场景的路径。');
-    if (!finite(next) || !(next > 0) || next > MAX_DURATION) fail('invalid-args', `时长必须在 ${MIN_DURATION}–${MAX_DURATION} 秒之间。`);
-    const ratio = next / tour.duration;
-    const frames = tour.keyframes.map((frame) => ({ t: frame.t * ratio, camera: frame.camera }));
-    setDoc({ ...tour, duration: next, keyframes: frames }, 'edited', { keepTime: true, origin });
-    time = clamp(time * ratio, 0, tour.duration);
-    applyAt(time);
-    render();
+    requirePath();
+    if (!finite(next) || next < MIN_DURATION || next > MAX_DURATION) fail('invalid-args', `时长必须在 ${MIN_DURATION}–${MAX_DURATION} 秒之间。`);
+    const ratio = tour.duration ? next / tour.duration : 1;
+    const frames = tour.keyframes.map(frame => ({ t: Math.min(next, frame.t * ratio), camera: frame.camera }));
+    setDoc({ ...tour, duration: next, keyframes: frames }, 'edited', { time: time * ratio, index: page * PAGE_SIZE });
     notify('tour-duration', { duration: round(tour.duration) }, origin);
     return ok({ duration: round(tour.duration) });
   }
 
   function setKeyframeTime(index, seconds, origin) {
-    if (!tour) fail('empty', '还没有路径。');
+    requirePath();
     const frames = tour.keyframes.map((frame) => ({ t: frame.t, camera: frame.camera }));
     if (!Number.isInteger(index) || index < 0 || index >= frames.length) fail('invalid-args', '关键帧下标越界。');
     if (!finite(seconds)) fail('invalid-args', '时间必须是数字。');
-    const lo = index === 0 ? 0 : frames[index - 1].t + 0.01;
-    const hi = index === frames.length - 1 ? tour.duration : frames[index + 1].t - 0.01;
-    // 首帧固定从 0 开始；其余帧夹在邻居之间，保证严格递增。
-    const value = index === 0 ? 0 : clamp(seconds, Math.max(0.01, lo), Math.max(lo, hi));
-    frames[index] = { t: value, camera: frames[index].camera };
-    setDoc({ ...tour, keyframes: frames }, 'edited', { keepTime: true, origin });
-    notify('tour-keyframe', { op: 'retime', keyframes: tour.keyframes.length, time: round(value) }, origin);
-    return ok({ time: round(value) });
+    if (!index || seconds <= frames[index - 1].t || seconds >= (frames[index + 1]?.t ?? Infinity) || seconds > tour.duration) {
+      fail('invalid-args', '时间必须在相邻路径点之间，不能超过总时长。');
+    }
+    frames[index].t = seconds;
+    setDoc({ ...tour, keyframes: frames }, 'edited', { time: seconds, index });
+    notify('tour-keyframe', { op: 'retime', keyframes: tour.keyframes.length, time: round(seconds) }, origin);
   }
 
   function seek(seconds, origin) {
-    if (!tour) fail('empty', '还没有路径。');
-    if (isStale()) fail('stale', '当前路径属于其他场景，先重置或载入本场景的路径。');
     if (!finite(seconds)) fail('invalid-args', '定位时间必须是数字（秒）。');
+    applyAt(seconds);
     time = clamp(seconds, 0, tour.duration);
-    applyAt(time);
     renderTime();
     renderMeta();
     if (origin !== 'silent') notify('tour-seek', { time: round(time) }, origin);
@@ -733,10 +753,16 @@ export function createTourPanel(container, host, options) {
   function action(name, args, meta) {
     const origin = meta && meta.origin === 'user' ? 'user' : 'api';
     return Promise.resolve()
-      .then(() => dispatch(name, args || {}, origin))
-      .catch((error) => {
-        if (!error || !error.code) report(error);
-        throw error;
+      .then(() => {
+        const before = side;
+        try {
+          return dispatch(name, args || {}, origin);
+        } catch (error) {
+          // 在另一栏生成或导入失败时，仍可继续编辑原栏路径。
+          if (side !== before) { refreshSnapshot(before); render(); }
+          if (!error || !error.code) report(error);
+          throw error;
+        }
       });
   }
 
@@ -747,7 +773,7 @@ export function createTourPanel(container, host, options) {
       case 'tour-set': {
         const input = args.tour !== undefined ? args.tour : args.doc !== undefined ? args.doc : args.keyframes ? args : undefined;
         if (input === undefined) fail('invalid-args', 'tour-set 需要 {tour} 或直接给路径文档。');
-        const result = setDoc(input, 'imported', { origin });
+        const result = setDoc(input, 'imported', { origin, side: args.side });
         notify('tour-set', { source: origin, kind: tour.kind, keyframes: tour.keyframes.length }, origin);
         return result;
       }
@@ -756,9 +782,7 @@ export function createTourPanel(container, host, options) {
       case 'tour-play': {
         if (args.side !== undefined) {
           if (!SIDES.includes(args.side)) fail('invalid-args', 'side 只能是 left / right（左右联动由主程序做）。');
-          refreshSnapshot(args.side);
-        } else {
-          refreshSnapshot(side);
+          if (args.side !== side) fail('stale', '请先在指定栏载入路径。');
         }
         if (args.speed !== undefined) {
           const value = numberArg(args.speed);
@@ -770,17 +794,19 @@ export function createTourPanel(container, host, options) {
       }
       case 'tour-pause': {
         const was = stopPlay();
-        if (tour) applyAt(time);
+        refreshSnapshot(side);
         render();
         if (was) notify('tour-pause', { time: round(time) }, origin);
         return ok({ time: round(time) });
       }
       case 'tour-seek':
         return seek(numberArg(args.t !== undefined ? args.t : args.time), origin);
+      case 'tour-capture':
+        return locateCapture(args.index, origin);
       case 'tour-add-keyframe':
-        return addKeyframe(numberArg(args.t), origin, args.side);
+        return addKeyframe(args, origin);
       case 'tour-remove-keyframe':
-        return removeKeyframe(args.index !== undefined ? Number(args.index) : numberArg(args.t), origin);
+        return removeKeyframe(args, origin);
       case 'tour-reset': {
         const had = !!tour;
         tour = null;
@@ -796,7 +822,7 @@ export function createTourPanel(container, host, options) {
         return setDuration(numberArg(args.duration !== undefined ? args.duration : args.seconds), origin);
       case 'tour-import': {
         const text = args.json !== undefined ? args.json : args.tour !== undefined ? args.tour : args;
-        const result = setDoc(text, 'imported', { origin });
+        const result = setDoc(text, 'imported', { origin, side: args.side });
         notify('tour-import', { source: 'file', kind: tour.kind, keyframes: tour.keyframes.length }, origin);
         return result;
       }
@@ -820,7 +846,7 @@ export function createTourPanel(container, host, options) {
           const doc = kept.get(key);
           if (!doc) fail('invalid-args', '没有这个场景保留的路径。');
           if (snapshot && key !== snapshot.key) fail('scene-mismatch', '这份路径属于其他场景，不会自动套用。');
-          return setDoc(doc, 'kept', { origin });
+          return setDoc(doc, 'kept', { origin, side });
         }
         return ok({ tours: list });
       }
@@ -850,6 +876,9 @@ export function createTourPanel(container, host, options) {
       distance: finite(distance) ? round(distance) : null,
       distanceUnit: 'scene',
       nearest: index,
+      captures: snapshot?.views.length ?? 0,
+      captureIndex: hasViews() ? captureIndex : null,
+      frame_id: snapshot?.captureViews[captureIndex]?.frame_id ?? null,
       proximity: proximityOf(distance),
       stale: isStale(),
       source,
@@ -864,23 +893,19 @@ export function createTourPanel(container, host, options) {
     state,
     pause() {
       if (!stopPlay()) return;
+      refreshSnapshot(side);
       render();
-      if (tour) {
-        try {
-          applyAt(time);
-        } catch (error) {
-          report(error);
-          showNote(error && error.message ? error.message : String(error), 'error');
-        }
-      }
     },
-    onSceneChange() {
-      const before = snapshot ? snapshot.key : null;
+    refresh,
+    // A click on a marker inside a renderer has already changed the camera.
+    // Select that same point for “加入路径” without writing the pose twice.
+    selectCapture(index) {
       refreshSnapshot();
-      const after = snapshot ? snapshot.key : '';
-      if (before === after) return;
-      handleSceneChange(before, after);
+      if (!Number.isInteger(index) || !snapshot?.captureViews[index]) return;
+      captureIndex = index;
+      renderMeta();
     },
+    onSceneChange: refresh,
     manualInteraction,
   };
 
@@ -922,7 +947,7 @@ export function createTourPanel(container, host, options) {
       case 'k':
       case 'K':
         event.preventDefault();
-        run('tour-add-keyframe');
+        appendWaypoint();
         break;
       case 'Delete':
       case 'Backspace':
@@ -939,20 +964,15 @@ export function createTourPanel(container, host, options) {
 
   function manualInteraction() {
     if (applying) return;
-    if (playing) {
-      // 播放中人工接管：停播，但不要把相机弹回当前帧，让用户接着拖。
-      stopPlay();
-      render();
-      notify('tour-manual', { time: round(time), distance: state().distance }, 'user');
-      return;
-    }
-    refreshSnapshot(tour ? side : undefined);
+    // 播放中人工接管：停播，但不要把相机弹回当前帧，让用户接着拖。
+    const was = stopPlay();
+    refresh();
+    if (was) renderTime();
     const now = performance.now();
-    if (now - manualAt < 400) return;
+    if (!was && now - manualAt < 400) return;
     manualAt = now;
     const { distance } = nearestView();
     notify('tour-manual', { time: round(time), distance: finite(distance) ? round(distance) : null }, 'user');
-    renderMeta();
   }
 
   function round(value, digits) {
@@ -977,26 +997,36 @@ export function createTourPanel(container, host, options) {
   }
 
   function render() {
-    ui.badge.textContent = tour ? KIND_LABEL[tour.kind] || tour.kind : '无路径';
-    ui.badge.className = `tp-badge${tour ? ' has-tour' : ''}${isStale() ? ' is-stale' : ''}`;
-    ui.play.textContent = playing ? '暂停' : '播放';
-    ui.play.setAttribute('aria-pressed', playing ? 'true' : 'false');
-    ui.play.disabled = !tour || isStale();
-    ui.range.disabled = !tour || isStale();
-    ui.dur.disabled = !tour;
-    ui.add.disabled = !snapshot || !snapshot.camera;
-    ui.del.disabled = !tour;
-    ui.reset.disabled = !tour;
-    ui.exportBtn.disabled = !tour;
-    ui.range.max = String(tour ? Math.max(tour.duration, 0.01) : 1);
-    ui.dur.value = tour ? round(tour.duration, 2) : '';
-    ui.stale.hidden = !isStale();
-    if (isStale()) {
-      ui.staleText.textContent = `路径属于「${tour.scene && tour.scene.label ? tour.scene.label : '其他场景'}」，未套用到当前场景。`;
-      const currentKept = !!(snapshot && kept.has(snapshot.key));
-      ui.staleLoad.hidden = !currentKept;
-      ui.staleLoad.textContent = currentKept ? '载入本场景路径' : '';
-    }
+    if (hasViews() && !rendered?.views.length) ui.kindSelect.value = 'capture';
+    rendered = snapshot;
+    const stale = isStale(), path = stale ? null : tour;
+    const count = path?.keyframes.length ?? 0;
+    ui.mapTitle.textContent = `${side === 'right' ? 'B' : 'A'} 栏俯视`;
+    ui.captureWrap.hidden = !hasViews();
+    ui.captureNo.max = String(snapshot?.views.length || 1);
+    ui.captureCount.textContent = `/ ${snapshot?.views.length || 0}`;
+    ui.mapHint.textContent = hasViews() ? '点青色机位定位，滚轮缩放。重叠时按序号选。' : '没有采集机位，可移动镜头后加入当前视角。';
+    ui.kindSelect.querySelectorAll?.('option').forEach(opt => {
+      opt.disabled = !hasViews() && ['capture', 'offset'].includes(opt.value);
+    });
+    if (!hasViews() && ['capture', 'offset'].includes(ui.kindSelect.value)) ui.kindSelect.value = 'orbit';
+    ui.generate.disabled = !snapshot?.camera;
+    ui.badge.textContent = path ? (source === 'edited' ? '自制路径' : KIND_LABEL[path.kind] || '自定义路径') : '未建路径';
+    ui.badge.className = `tp-badge${path ? ' has-tour' : ''}`;
+    ui.kf.textContent = `${count} 个路径点`;
+    ui.play.disabled = ui.range.disabled = count < 2;
+    ui.dur.disabled = !path;
+    ui.add.disabled = !snapshot?.camera;
+    ui.reset.disabled = ui.exportBtn.disabled = !path;
+    ui.range.max = String(path?.duration || 1);
+    ui.dur.value = path ? round(path.duration, 3) : '';
+    ui.loopBox.checked = loop;
+    ui.staleLoad.hidden = !!path || !kept.has(snapshot?.key);
+    ui.stale.hidden = !stale && ui.staleLoad.hidden;
+    ui.staleText.textContent = stale ? '已保留其他场景的路径，未套用。' : '路径已清空。';
+    ui.staleLoad.textContent = '恢复本场景路径';
+    ui.pathHint.hidden = count >= 2;
+    ui.pathHint.textContent = count ? '再加一个路径点就能播放。' : '按顺序添加路径点，或直接生成整条路径。';
     ui.keptNote.textContent = kept.size ? `已保留 ${kept.size} 个场景的路径（各一条，换场景不自动套用）。` : '本会话还没有保留其他路径。';
     renderTime();
     renderMeta();
@@ -1004,23 +1034,95 @@ export function createTourPanel(container, host, options) {
   }
 
   function renderTime() {
-    ui.time.textContent = `${fmtSeconds(time)} / ${fmtSeconds(tour ? tour.duration : 0)} s`;
-    ui.range.value = String(tour ? clamp(time, 0, tour.duration) : 0);
-    ui.range.setAttribute('aria-valuetext', `${fmtSeconds(time)} 秒，共 ${fmtSeconds(tour ? tour.duration : 0)} 秒`);
+    const duration = isStale() ? 0 : tour?.duration || 0;
+    const at = clamp(time, 0, duration);
+    ui.time.textContent = `${fmtSeconds(at)} / ${fmtSeconds(duration)} s`;
+    ui.range.value = String(at);
+    ui.range.setAttribute('aria-valuetext', `${fmtSeconds(at)} 秒，共 ${fmtSeconds(duration)} 秒`);
     const label = playing ? '暂停' : '播放';
     if (ui.play.textContent !== label) ui.play.textContent = label;
     ui.play.setAttribute('aria-pressed', playing ? 'true' : 'false');
   }
 
   function renderMeta() {
+    renderMap();
+    renderDistance();
+    if (!hasViews()) return;
+    const raw = snapshot.captureViews[captureIndex];
+    if (document.activeElement !== ui.captureNo) ui.captureNo.value = String(captureIndex + 1);
+    ui.capturePrev.disabled = captureIndex === 0;
+    ui.captureNext.disabled = captureIndex === snapshot.views.length - 1;
+    ui.captureLabel.textContent = `${raw.frame_id == null ? '' : `帧 ${raw.frame_id}`}${readHostCamera(raw) ? '' : ' 仅位置，沿用当前朝向'}`;
+    ui.addCapture.textContent = `＋采集点 ${captureIndex + 1} 加入路径`;
+    ui.addCapture.disabled = ui.captureGo.disabled = !snapshot.camera;
+  }
+
+  function renderMap() {
+    const camera = playing && lastPose ? lastPose : snapshot?.camera;
+    overview = tourOverview(snapshot?.views || [], isStale() ? [] : tour?.keyframes || [], camera, MAP_WIDTH, MAP_HEIGHT, 17);
+    if (zoom !== 1) {
+      const transform = ([x, y]) => [zoom * x + panX, zoom * y + panY];
+      overview.captures = overview.captures.map(transform);
+      overview.path = overview.path.map(transform);
+      if (overview.position) overview.position = transform(overview.position);
+    }
+    const ctx = ui.map.getContext?.('2d');
+    if (!ctx?.arc) return;
+    ctx.setTransform(2, 0, 0, 2, 0, 0);
+    ctx.clearRect(0, 0, MAP_WIDTH, MAP_HEIGHT);
+    ctx.lineJoin = ctx.lineCap = 'round';
+    const { captures, path, position, heading } = overview;
+    const cyan = '#86ead2', gold = '#f1c483', ink = '#091820';
+    function dot([x, y], r, fill, border) {
+      ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.fillStyle = fill; ctx.fill();
+      if (border) { ctx.strokeStyle = border; ctx.lineWidth = 1.5; ctx.stroke(); }
+    }
+    function line(points, color, width) {
+      ctx.beginPath();
+      for (const [x, y] of points) ctx.lineTo(x, y);
+      ctx.strokeStyle = color; ctx.lineWidth = width; ctx.stroke();
+    }
+    line(captures, '#478f8c', 3.5);
+    ctx.fillStyle = cyan;
+    for (const [x, y] of captures) ctx.fillRect(x - 1.25, y - 1.25, 2.5, 2.5);
+    ctx.setLineDash([5, 3]); line(path, gold, 2); ctx.setLineDash([]);
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.font = 'bold 10px system-ui';
+    path.forEach((point, i) => {
+      if (path.length <= 16 || i === 0 || i === path.length - 1) {
+        // 镜头经常正好停在路径点上，编号避开白色箭头。
+        let label = point;
+        if (position && Math.hypot(point[0] - position[0], point[1] - position[1]) < 12) {
+          const sign = point[0] < MAP_WIDTH / 2 ? 1 : -1;
+          label = [point[0] + 20 * sign, point[1] + (point[1] < MAP_HEIGHT / 2 ? 16 : -16)];
+          line([point, label], gold, 1);
+        }
+        dot(label, path.length > 99 ? 13 : 8, gold, ink);
+        ctx.fillStyle = ink; ctx.fillText(String(i + 1), label[0], label[1], 24);
+      } else if (path.length <= 100) dot(point, 2.5, gold, ink);
+    });
+    if (captures[captureIndex]) dot(captures[captureIndex], 10, 'transparent', cyan);
+    if (position) {
+      ctx.save(); ctx.translate(...position);
+      if (heading !== null) {
+        ctx.rotate(heading);
+        ctx.beginPath(); ctx.moveTo(15, 0); ctx.lineTo(4, -5); ctx.lineTo(4, 5); ctx.closePath();
+        ctx.strokeStyle = ink; ctx.lineWidth = 2; ctx.stroke(); ctx.fillStyle = 'white'; ctx.fill();
+      }
+      dot([0, 0], 4, 'white', ink);
+      ctx.restore();
+    }
+  }
+
+  function renderDistance() {
     const { distance, index } = nearestView();
     const proximity = proximityOf(distance);
-    ui.kf.textContent = `${tour ? tour.keyframes.length : 0} 帧`;
+    ui.meta.hidden = !hasViews();
     if (distance === null) {
       ui.dist.textContent = '距最近采集相机 —';
       ui.cov.textContent = hasViews() ? '无法判断远近' : '没有采集相机数据';
       ui.cov.className = 'tp-cov';
-      ui.distHint.textContent = hasViews() ? '' : '没有采集相机数据，无法判断当前位置是否偏离采集路径。';
+      ui.distHint.textContent = '';
       return;
     }
     ui.dist.textContent = `距采集相机 ${fmtUnits(distance)} 场景单位`;
@@ -1029,66 +1131,77 @@ export function createTourPanel(container, host, options) {
     ui.cov.textContent = proximity === 'near' ? '在采集位置附近' : proximity === 'edge' ? '已偏离采集路径' : proximity === 'far' ? '离采集路径很远' : '无法判断远近';
     ui.cov.className = `tp-cov is-${proximity}`;
     // 距离只是位移：离采集位置远时，画面是外推，不是几何真值。
-    ui.distHint.textContent = proximity === 'edge'
-      ? '已偏离采集路径：这里是位移，不代表该处被观测到；画面不是几何真值。'
-      : proximity === 'far'
-        ? '离采集路径很远：几乎没有本地观测，画面不是几何真值。'
-        : '';
+    ui.distHint.textContent = proximity === 'edge' || proximity === 'far'
+      ? '距离仅表示位置差，不能判断该处是否被拍到。' : '';
   }
 
   function renderList() {
     ui.listBody.replaceChildren();
-    if (!tour) {
-      ui.listWrap.hidden = true;
-      listSignature = '';
-      return;
-    }
-    const signature = `${tour.id}|${tour.keyframes.length}|${tour.duration}`;
-    if (signature === listSignature && ui.listBody.childElementCount) {
-      ui.listWrap.hidden = false;
-      return;
-    }
-    listSignature = signature;
-    ui.listWrap.hidden = false;
+    ui.listWrap.hidden = !tour || isStale();
+    if (ui.listWrap.hidden) return;
     const frames = tour.keyframes;
-    const limit = Math.min(frames.length, 80);
-    for (let i = 0; i < limit; i++) {
+    const first = page * PAGE_SIZE, limit = Math.min(frames.length, first + PAGE_SIZE);
+    ui.pages.hidden = frames.length <= PAGE_SIZE;
+    ui.prevPage.disabled = page === 0;
+    ui.nextPage.disabled = limit === frames.length;
+    ui.pageNo.value = String(page + 1);
+    ui.pageNo.max = String(Math.ceil(frames.length / PAGE_SIZE));
+    ui.pageCount.textContent = `/ ${ui.pageNo.max} 页`;
+    for (let i = first; i < limit; i++) {
       const frame = frames[i];
       const row = el('div', { class: 'tp-kf-row' },
-        el('button', { class: 'tp-kf-go', type: 'button', title: '定位到这一帧', text: `#${i + 1}`, onclick: () => run('tour-seek', { t: frame.t }) }),
-        el('input', { class: 'tp-kf-t', type: 'number', min: '0', step: '0.1', value: String(round(frame.t, 2)), 'aria-label': `第 ${i + 1} 帧时间（秒）` }),
+        el('button', { class: 'tp-kf-go', type: 'button', title: `跳到路径点 ${i + 1}`, text: `跳到 ${i + 1}`, onclick: () => jumpTo(i) }),
+        el('input', { class: 'tp-kf-t', type: 'number', disabled: !i, min: '0', step: 'any', value: String(round(frame.t, 6)), 'aria-label': `第 ${i + 1} 个路径点时间（秒）` }),
         el('span', { class: 'tp-unit', text: 's' }),
-        el('button', { class: 'tp-kf-del', type: 'button', title: '删除这一帧', text: '删', onclick: () => run('tour-remove-keyframe', { index: i }) }),
+        el('button', { class: 'tp-kf-replace', type: 'button', title: `用当前视角替换路径点 ${i + 1}`, text: '用当前替换', onclick: () => run('tour-add-keyframe', { index: i }) }),
+        el('button', { class: 'tp-kf-del', type: 'button', title: `移除路径点 ${i + 1}`, text: '移除', onclick: () => run('tour-remove-keyframe', { index: i }) }),
       );
       row.querySelector('.tp-kf-t').addEventListener('change', (event) => {
         try {
-          const result = setKeyframeTime(i, Number(event.target.value), 'user');
-          event.target.value = String(round(result.time, 2));
-          render();
+          setKeyframeTime(i, Number(event.target.value), 'user');
         } catch (error) {
           showNote(error.message, 'error');
-          listSignature = '';
           renderList();
         }
       });
       ui.listBody.append(row);
     }
-    if (frames.length > limit) {
-      ui.listBody.append(el('p', { class: 'tp-note', text: `只显示前 ${limit} 帧（共 ${frames.length} 帧）。` }));
-    }
+  }
+
+  function jumpTo(index) {
+    stopPlay();
+    page = Math.floor(index / PAGE_SIZE);
+    renderList();
+    run('tour-seek', { t: tour.keyframes[index].t });
   }
 
   // =========================================================================
   // 内部：DOM
 
   function build() {
+    const button = (cls, text, title) => el('button', { class: `tp-btn tp-small ${cls}`, type: 'button', text, title });
+    const mapTitle = el('strong', { class: 'tp-title' });
+    const map = el('canvas', { class: 'tp-map', width: 2 * MAP_WIDTH, height: 2 * MAP_HEIGHT,
+      'aria-label': '路线俯视图，青色采集点、金色路径点、白色当前镜头。可用下方序号定位。' });
+    const fit = button('tp-fit', '全图', '恢复完整路线俯视图');
+    const mapHint = el('p', { class: 'tp-hint' });
+    const capturePrev = button('tp-capture-prev', '‹', '上一个采集点');
+    const captureNext = button('tp-capture-next', '›', '下一个采集点');
+    const captureNo = el('input', { class: 'tp-capture-no', type: 'number', min: '1', step: '1', 'aria-label': '采集点序号' });
+    const captureCount = el('span', { class: 'tp-hint' });
+    const captureLabel = el('span', { class: 'tp-capture-label tp-hint' });
+    const captureGo = button('tp-capture-go', '定位', '跳到指定序号的采集机位');
+    const addCapture = button('tp-add-capture', '＋采集点', '追加所选采集机位到路径末尾');
+    const captureWrap = el('div', { class: 'tp-capture' },
+      el('div', { class: 'tp-row' }, '采集点', capturePrev, captureNo, captureCount, captureNext, captureGo),
+      el('div', { class: 'tp-row' }, captureLabel, el('span', { class: 'tp-spacer' }), addCapture));
     const kindSelect = el('select', { class: 'tp-kind', 'aria-label': '路径类型' },
       ...KINDS.map(([value, label]) => el('option', { value, text: label })));
-    const generate = el('button', { class: 'tp-btn tp-primary', type: 'button', title: '按当前视角和采集轨迹生成路径', text: '生成' });
+    const generate = el('button', { class: 'tp-btn tp-primary', type: 'button', title: '按所选类型生成整条路径', text: '生成路径' });
     const play = el('button', { class: 'tp-btn tp-play', type: 'button', text: '播放', 'aria-pressed': 'false', 'aria-label': '播放或暂停' });
-    const add = el('button', { class: 'tp-btn', type: 'button', text: '＋当前视角', title: '把当前相机加为关键帧（K）' });
-    const del = el('button', { class: 'tp-btn', type: 'button', text: '移除', title: '移除离当前时间最近的关键帧（Delete）' });
-    const reset = el('button', { class: 'tp-btn tp-quiet', type: 'button', text: '重置', title: '清空当前路径（保留在库中）' });
+    const add = button('tp-add', '＋当前视角', '追加当前视角到路径末尾（K）');
+    const reset = button('tp-reset tp-quiet', '清空路径', '清空当前路径，创建新路径前可恢复');
+    const pathHint = el('p', { class: 'tp-hint' });
     const range = el('input', { class: 'tp-range', type: 'range', min: '0', step: '0.05', value: '0', 'aria-label': '时间轴' });
     const time = el('span', { class: 'tp-time', text: '0.0 / 0.0 s' });
     const dur = el('input', { class: 'tp-dur', type: 'number', min: String(MIN_DURATION), max: String(MAX_DURATION), step: '0.5', 'aria-label': '路径时长（秒）' });
@@ -1098,7 +1211,7 @@ export function createTourPanel(container, host, options) {
     const cov = el('span', { class: 'tp-cov', text: '无法判断远近' });
 
     const staleText = el('span', { class: 'tp-stale-text' });
-    const staleLoad = el('button', { class: 'tp-btn tp-small', type: 'button' });
+    const staleLoad = button('tp-restore', '恢复本场景路径');
     const stale = el('div', { class: 'tp-stale', hidden: true }, staleText, staleLoad);
 
     const offset = el('input', { class: 'tp-num', type: 'number', step: '0.1', placeholder: '自动', 'aria-label': '侧向偏离距离（场景单位）' });
@@ -1119,18 +1232,22 @@ export function createTourPanel(container, host, options) {
 
     const note = el('p', { class: 'tp-note', role: 'status', 'aria-live': 'polite' });
     const listBody = el('div', { class: 'tp-kf-list' });
+    const prevPage = button('tp-prev-page', '上一页');
+    const nextPage = button('tp-next-page', '下一页');
+    const pageNo = el('input', { type: 'number', class: 'tp-page-no', min: '1', step: '1', 'aria-label': '路径点页码' });
+    const pageCount = el('span', { class: 'tp-hint' });
+    const pages = el('div', { class: 'tp-row tp-pages' }, prevPage, pageNo, pageCount, nextPage);
     const listWrap = el('div', { class: 'tp-kf-wrap', hidden: true },
-      el('div', { class: 'tp-kf-head' }, el('span', { text: '关键帧' }), el('span', { class: 'tp-hint', text: '首帧固定在 0 秒' })),
-      listBody);
+      el('div', { class: 'tp-kf-head' }, el('span', { text: '路径点 · 到达时间' }), el('span', { class: 'tp-hint', text: '首点固定在 0 秒' })),
+      listBody, pages);
 
     const advanced = el('details', { class: 'tp-adv' },
-      el('summary', { text: '高级编辑' }),
+      el('summary', { text: '生成参数与数学曲线' }),
       el('div', { class: 'tp-grid' },
         el('label', { class: 'tp-field' }, el('span', { text: '侧向偏离' }), offset),
         el('label', { class: 'tp-field' }, el('span', { text: '半径' }), radius),
         el('label', { class: 'tp-field' }, el('span', { text: '种子' }), seed),
         el('label', { class: 'tp-field' }, el('span', { text: '公式采样' }), samples),
-        el('label', { class: 'tp-field tp-check' }, loopBox, el('span', { text: '循环' })),
       ),
       el('p', { class: 'tp-hint', text: '长度沿用输入场景的单位，只有输入声明米制时才是米。' }),
       el('h4', { text: '数学曲线公式' }),
@@ -1141,46 +1258,108 @@ export function createTourPanel(container, host, options) {
         el('span', { class: 'tp-axis', text: '参数' }), fParams,
       ),
       el('div', { class: 'tp-row' }, formulaReset),
-      listWrap,
-      el('div', { class: 'tp-row' }, importBtn, exportBtn, fileInput),
-      el('h4', { text: '路径保留' }),
-      keptNote,
     );
 
     const distHint = el('p', { class: 'tp-hint tp-dist-hint' });
+    const meta = el('div', { class: 'tp-row tp-meta' }, dist, cov);
 
     const root = el('div', { class: 'tp', tabindex: '0', role: 'region', 'aria-label': '轨迹工作台' },
+      el('div', { class: 'tp-row tp-legend' }, mapTitle, el('span', { class: 'tp-spacer' }),
+        el('span', { class: 'tp-rail', text: '● 采集' }), el('span', { class: 'tp-path', text: '┄ 路径' }), '➤ 当前', fit),
+      map, mapHint, captureWrap,
+      stale,
+      note,
       el('div', { class: 'tp-head' },
-        el('span', { class: 'tp-title', text: '轨迹' }),
         badge,
-        el('span', { class: 'tp-spacer' }),
         kf,
         time,
       ),
-      stale,
-      el('div', { class: 'tp-row' }, kindSelect, generate),
-      el('div', { class: 'tp-row tp-transport' }, play, add, del, reset),
+      el('div', { class: 'tp-row tp-transport' }, add, el('span', { class: 'tp-spacer' }), reset, play),
+      pathHint,
       el('div', { class: 'tp-row tp-timeline' }, range),
-      el('div', { class: 'tp-row tp-meta' }, dist, cov, el('span', { class: 'tp-spacer' }), el('label', { class: 'tp-durlabel' }, '时长', dur, el('span', { class: 'tp-unit', text: 's' }))),
-      distHint,
+      el('div', { class: 'tp-row' }, el('label', { class: 'tp-field tp-check' }, loopBox, '循环播放'),
+        el('label', { class: 'tp-durlabel' }, '总时长', dur, el('span', { class: 'tp-unit', text: 's' }))),
+      listWrap,
+      el('div', { class: 'tp-row' }, kindSelect, generate),
       advanced,
-      note,
+      el('div', { class: 'tp-row' }, importBtn, exportBtn, fileInput), keptNote,
+      meta, distHint,
     );
 
     return {
-      root, kindSelect, generate, play, add, del, reset, range, time, dur, badge, kf, dist, cov,
+      root, kindSelect, generate, play, add, reset, range, time, dur, badge, kf, dist, cov,
+      map, fit, mapTitle, mapHint, capturePrev, captureNext, captureNo, captureCount, captureLabel,
+      captureWrap, captureGo, addCapture, pathHint, pages, prevPage, nextPage, pageNo, pageCount, meta,
       stale, staleText, staleLoad, offset, radius, seed, samples, loopBox,
       fEye, fTarget, fParams, formulaReset, importBtn, exportBtn, fileInput, keptNote,
       note, listBody, listWrap, distHint,
     };
   }
 
+  function appendWaypoint(capture) {
+    if (isStale() && !canReplace()) return;
+    run('tour-add-keyframe', { capture, fresh: isStale() });
+  }
+
+  function mapPoint(event) {
+    const rect = ui.map.getBoundingClientRect();
+    return [(event.clientX - rect.left) * MAP_WIDTH / rect.width, (event.clientY - rect.top) * MAP_HEIGHT / rect.height];
+  }
+
+  function canReplace() {
+    const previous = kept.get(sceneKeyOf(readCurrent()?.asset));
+    return !tour || !previous ||
+      confirm(`将替换本场景已保留的 ${previous.keyframes.length} 个路径点。要保留请先下载 JSON。继续吗？`);
+  }
+
   function bind() {
     ui.root.addEventListener('keydown', onKeyDown);
-    ui.generate.addEventListener('click', () => run('tour-generate', { kind: ui.kindSelect.value }));
+    ui.map.addEventListener('click', event => {
+      const [x, y] = mapPoint(event);
+      const index = pickWaypoint(overview.captures, x, y, 10);
+      if (index >= 0) return run('tour-capture', { index });
+      const waypoint = pickWaypoint(overview.path, x, y, 10);
+      if (waypoint >= 0) jumpTo(waypoint);
+    });
+    ui.map.addEventListener('wheel', event => {
+      if (event.ctrlKey || !event.deltaY) return;
+      event.preventDefault();
+      const [x, y] = mapPoint(event);
+      const next = clamp(zoom * (event.deltaY < 0 ? 1.5 : 1 / 1.5), 1, 64);
+      panX = clamp(x - (x - panX) * next / zoom, MAP_WIDTH * (1 - next), 0);
+      panY = clamp(y - (y - panY) * next / zoom, MAP_HEIGHT * (1 - next), 0);
+      zoom = next;
+      renderMap();
+    }, { passive: false });
+    ui.fit.addEventListener('click', () => { zoom = 1; panX = panY = 0; renderMap(); });
+    ui.capturePrev.addEventListener('click', () => run('tour-capture', { index: captureIndex - 1 }));
+    ui.captureNext.addEventListener('click', () => run('tour-capture', { index: captureIndex + 1 }));
+    ui.captureNo.addEventListener('input', () => {
+      const index = Number(ui.captureNo.value) - 1;
+      if (!Number.isInteger(index) || !snapshot?.views[index]) {
+        ui.addCapture.disabled = ui.captureGo.disabled = true;
+        return;
+      }
+      captureIndex = index;
+      renderMeta();
+    });
+    ui.captureNo.addEventListener('change', () => { ui.captureNo.value = String(captureIndex + 1); renderMeta(); });
+    ui.captureNo.addEventListener('keydown', event => {
+      if (event.key === 'Enter') run('tour-capture', { index: Number(ui.captureNo.value) - 1 });
+    });
+    ui.captureGo.addEventListener('click', () => run('tour-capture', { index: Number(ui.captureNo.value) - 1 }));
+    ui.addCapture.addEventListener('click', () => appendWaypoint(captureIndex));
+    ui.prevPage.addEventListener('click', () => { page--; renderList(); });
+    ui.nextPage.addEventListener('click', () => { page++; renderList(); });
+    ui.pageNo.addEventListener('change', () => {
+      page = clamp(Math.trunc(Number(ui.pageNo.value)) || 1, 1, Number(ui.pageNo.max)) - 1;
+      renderList();
+    });
+    ui.generate.addEventListener('click', () => {
+      if (canReplace()) run('tour-generate', { kind: ui.kindSelect.value });
+    });
     ui.play.addEventListener('click', () => run(playing ? 'tour-pause' : 'tour-play'));
-    ui.add.addEventListener('click', () => run('tour-add-keyframe'));
-    ui.del.addEventListener('click', () => run('tour-remove-keyframe'));
+    ui.add.addEventListener('click', () => appendWaypoint());
     ui.reset.addEventListener('click', () => run('tour-reset'));
     ui.dur.addEventListener('change', () => {
       try {
@@ -1198,16 +1377,19 @@ export function createTourPanel(container, host, options) {
     });
     ui.range.addEventListener('input', () => {
       if (!tour) return;
-      time = clamp(Number(ui.range.value), 0, tour.duration);
-      applyAt(time);
-      renderTime();
+      stopPlay();
+      try { seek(Number(ui.range.value), 'silent'); }
+      catch (error) { showNote(error.message, 'error'); render(); }
     });
     ui.range.addEventListener('change', () => {
       if (!tour) return;
       notify('tour-seek', { time: round(time) }, 'user');
       renderMeta();
     });
-    ui.loopBox.addEventListener('change', () => { loop = ui.loopBox.checked; });
+    ui.loopBox.addEventListener('change', () => {
+      loop = ui.loopBox.checked;
+      if (tour && !isStale()) tour.loop = loop;
+    });
     ui.formulaReset.addEventListener('click', () => {
       fillFormulaInputs(formulaTemplate());
       ui.kindSelect.value = 'formula';
@@ -1216,10 +1398,13 @@ export function createTourPanel(container, host, options) {
     ui.fileInput.addEventListener('change', async () => {
       const file = ui.fileInput.files && ui.fileInput.files[0];
       if (!file) return;
-      const text = await file.text();
-      const result = await run('tour-import', { json: text });
-      if (result) showNote(`已导入 ${file.name}。`, 'ok');
       ui.fileInput.value = '';
+      const before = snapshot;
+      const text = await file.text();
+      if (!before || side !== before.side || snapshot?.key !== before.key) return showNote('场景已切换，请重新导入。', 'error');
+      if (!canReplace()) return;
+      const result = await run('tour-import', { json: text, side });
+      if (result) showNote(`已导入 ${file.name}。`, 'ok');
     });
     ui.exportBtn.addEventListener('click', async () => {
       const result = await run('tour-export');

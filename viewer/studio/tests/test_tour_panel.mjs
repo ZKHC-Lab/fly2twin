@@ -215,6 +215,8 @@ test('显式右侧生成读右相机、写右侧；apply 失败必须非成功�
     (error) => error.code === 'apply-failed',
   );
   host.failApply = false;
+  assert.equal(panel.state().side, 'right');
+  assert.equal(panel.state().stale, false);
   assert.deepEqual(host.errors, []);
 });
 
@@ -249,4 +251,173 @@ test('界面新建路径用当前活动栏；既有路径的播放/定位/编辑
   assert.equal(host.applied.at(-1).side, 'right');
   assert.equal(panel.state().side, 'right');
   assert.deepEqual(host.errors, []);
+});
+
+const click = async (node, event = {}) => {
+  assert.equal(node.disabled, false);
+  node.fire('click', event);
+  await new Promise(setImmediate);
+};
+
+function captures(n) {
+  return Array.from({length:n}, (_, i) => ({
+    frame_id: i * 8, eye: [i, 2, 0], target: [i, 2, -1], up: [0, 1, 0],
+    projection: {kind:'calibrated', K:[[600,0,300],[0,599,245],[0,0,1]], resolution:[640,480]},
+  }));
+}
+
+test('加载同一场景的 1050 个采集点：按图定位、按序号精选、独立加点，不铺开长列表', async () => {
+  const { panel, host, panes, root } = setup();
+  const get = cls => root.querySelector(cls);
+  host.ready = true;
+  panes.left.captureViews = [];
+  panel.refresh();
+  assert.equal(get('.tp-capture').hidden, true);
+  panes.left.captureViews = captures(1050);
+  panel.refresh();
+  assert.equal(panel.state().captures, 1050);
+  assert.equal(panel.state().frame_id, 0);
+  assert.equal(get('.tp-capture').hidden, false);
+  assert.equal(get('.tp-kf-list').childElementCount, 0);
+  const map = get('.tp-map');
+  map.getBoundingClientRect = () => ({left:25, top:15, width:640, height:328});
+  const pos = {clientX:25 + 303 * 2, clientY:15 + 82 * 2};
+  map.fire('wheel', {...pos, deltaY:-1, preventDefault(){}});
+  await click(map, pos);
+  assert.equal(panel.state().captureIndex, 1049);
+  assert.equal(panel.state().frame_id, 8392);
+  assert.equal(panel.state().keyframes, 0);
+  const {frame_id, ...last} = panes.left.captureViews[1049];
+  assert.deepEqual(host.applied.at(-1).pose, last);
+  await click(get('.tp-add-capture'));
+  assert.equal(get('.tp-play').disabled, true);
+  await click(get('.tp-fit'));
+  await click(map, {clientX:25 + 17 * 2, clientY:15 + 82 * 2});
+  assert.equal(panel.state().frame_id, 0);
+  const input = get('.tp-capture-no');
+  input.value = '497'; input.fire('input');
+  await click(get('.tp-capture-go'));
+  assert.equal(panel.state().captureIndex, 496);
+  assert.equal(panel.state().keyframes, 1);
+  // 用户又手动移动了相机，“+采集点”仍取所选机位，不是刚刚移动后的视角。
+  panes.left.camera = { ...panes.left.camera, eye:[33, 3, 1] };
+  panel.refresh();
+  await click(get('.tp-add-capture'));
+  const doc = (await panel.action('tour-get')).tour;
+  assert.deepEqual(doc.keyframes.map(frame => frame.camera.eye[0]), [1049, 496]);
+  assert.equal(get('.tp-play').disabled, false);
+  await panel.action('tour-generate', {kind:'capture'});
+  assert.equal(panel.state().keyframes, 1050);
+  assert.equal(get('.tp-kf-list').childElementCount, 6);
+  get('.tp-page-no').value = '175'; get('.tp-page-no').fire('change');
+  await click(get('.tp-kf-list').children.at(-1).querySelector('.tp-kf-go'));
+  assert.deepEqual(panes.left.camera, last);
+  assert.equal(get('.tp-next-page').disabled, true);
+});
+
+test('手动路径点默认追加；单独跳到、替换、改时、移除、播放、人工接管、清空和恢复', async () => {
+  const { panel, host, panes, root } = setup();
+  const get = cls => root.querySelector(cls);
+  const row = (i, cls) => get('.tp-kf-list').children[i].querySelector(cls);
+  host.ready = true;
+  host.active = 'right';
+  panel.refresh();
+  assert.equal(get('.tp-capture').hidden, true);
+  await assert.rejects(panel.action('tour-capture', {index:0}), {code:'no-capture'});
+  for (const x of [4, 8, 12]) {
+    panes.right.camera = { ...panes.right.camera, eye:[x, 1, 0] };
+    panel.refresh();
+    await click(get('.tp-add'));
+  }
+  const read = async () => (await panel.action('tour-get')).tour.keyframes;
+  assert.deepEqual((await read()).map(f => f.t), [0, 2, 4]);
+  await click(row(1, '.tp-kf-go'));
+  assert.deepEqual(panes.right.camera.eye, [8, 1, 0]);
+  panes.right.camera = { ...panes.right.camera, eye:[17, 1, 0] };
+  await click(row(1, '.tp-kf-replace'));
+  assert.deepEqual((await read()).map(f => f.camera.eye[0]), [4, 17, 12]);
+  const input = row(1, '.tp-kf-t');
+  input.value = '1.25'; input.fire('change', {target:input});
+  assert.deepEqual((await read()).map(f => f.t), [0, 1.25, 4]);
+  await click(row(0, '.tp-kf-del'));
+  assert.deepEqual((await read()).map(f => f.t), [0, 2.75]);
+  await click(get('.tp-play'));
+  pump(300);
+  assert.equal(panel.state().playing, true);
+  const count = host.applied.length;
+  panel.manualInteraction(); pump(50);
+  assert.equal(panel.state().playing, false);
+  assert.equal(host.applied.length, count);
+  await click(get('.tp-reset'));
+  assert.equal(panel.state().keyframes, 0);
+  assert.equal(get('.tp-restore').hidden, false);
+  await click(get('.tp-restore'));
+  assert.equal(panel.state().keyframes, 2);
+  assert.ok(host.applied.every(a => a.side === 'right'));
+});
+
+test('换资产只显示本栏路线，不套用旧路径；恢复和视口拒绝写入都不丢原路径', async () => {
+  const { panel, host, panes, root } = setup();
+  const get = cls => root.querySelector(cls);
+  host.ready = true;
+  const left = await panel.action('tour-generate', {kind:'capture'});
+  await panel.action('tour-play');
+  const count = host.applied.length;
+  host.active = 'right'; panel.refresh(); pump(100);
+  assert.equal(panel.state().stale, true);
+  assert.equal(panel.state().playing, false);
+  assert.equal(get('.tp-kf-wrap').hidden, true);
+  await assert.rejects(panel.action('tour-seek', {t:1}), {code:'stale'});
+  await assert.rejects(panel.action('tour-play'), {code:'stale'});
+  assert.equal(host.applied.length, count);
+  await click(get('.tp-add'));
+  assert.equal(panel.state().keyframes, 1);
+  assert.equal(panel.state().scene, 'scene-B');
+  host.active = 'left'; panel.refresh();
+  await click(get('.tp-restore'));
+  assert.equal(panel.state().keyframes, left.state.keyframes);
+  const before = (await panel.action('tour-get')).tour;
+  host.failApply = true;
+  await assert.rejects(panel.action('tour-generate', {kind:'orbit'}), {code:'apply-failed'});
+  assert.deepEqual((await panel.action('tour-get')).tour, before);
+  host.failApply = false;
+  panes.left.asset = 'new-unannounced';
+  await assert.rejects(panel.action('tour-seek', {t:1}), {code:'stale'});
+  await assert.rejects(panel.action('tour-import', {tour:before}), {code:'scene-mismatch'});
+  assert.equal(panel.state().stale, true);
+});
+
+test('镜头移动时仅更新地图，取消生成不改变原路径；缺朝向的采集点沿用当前朝向并作标记', async t => {
+  const {panel, host, panes, root} = setup();
+  const get = cls => root.querySelector(cls);
+  const log = [];
+  const context = {};
+  for (const method of ['setTransform','clearRect','beginPath','arc','fill','stroke','lineTo','fillRect',
+    'setLineDash','fillText','save','translate','rotate','moveTo','closePath','restore']) {
+    context[method] = (...args) => log.push([method, ...args]);
+  }
+  get('.tp-map').getContext = () => context;
+  host.ready = true;
+  panel.refresh();
+  assert.equal(log.filter(([name]) => name === 'fillRect').length, 6);
+  assert.deepEqual(log.find(([name]) => name === 'rotate'), ['rotate', -Math.PI / 2]);
+  assert.match(get('.tp-capture-label').textContent, /沿用当前朝向/);
+  await click(get('.tp-capture-next'));
+  assert.deepEqual(panes.left.camera.eye, [1, 2, -1]);
+  assert.deepEqual(panes.left.camera.target, [1, 1.5, -6]);
+  await click(get('.tp-add-capture'));
+  const old = get('.tp-kf-row');
+  log.length = 0;
+  panes.left.camera = {...panes.left.camera, target:[2, 2, -1]};
+  panel.refresh();
+  assert.deepEqual(log.find(([name]) => name === 'rotate'), ['rotate', 0]);
+  assert.equal(log.find(([name]) => name === 'fillText')[1], '1');
+  assert.equal(get('.tp-kf-row'), old);
+  let confirmed = 0;
+  globalThis.confirm = () => { confirmed++; return false; };
+  t.after(() => { delete globalThis.confirm; });
+  await click(get('.tp-primary'));
+  assert.equal(confirmed, 1);
+  assert.equal(panel.state().keyframes, 1);
+  assert.equal(panel.state().kind, 'manual');
 });

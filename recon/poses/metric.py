@@ -1,4 +1,4 @@
-"""Assumed metric scales for image-only poses (camera height, moving speed); neither is a measured reference."""
+"""Global scale for a visual trajectory, from an assumption or synchronized metric camera centres."""
 
 import numpy as np
 
@@ -115,7 +115,23 @@ def walk_up(c2w, steps):
     return (up if up @ image_up > 0 else -up), record
 
 
-def speed_scale(c2w, timestamp_ns, speed_mps, stretch=30):
+def _time_steps(centers, timestamp_ns):
+    """One-second chords on a half-second clock. Do not interpolate across long gaps."""
+    stamps = np.asarray(timestamp_ns)
+    if len(stamps) != len(centers) or np.any(stamps[1:] <= stamps[:-1]):
+        raise ValueError('time-based speed needs strictly increasing timestamps')
+    seconds = (stamps - stamps[0]).astype(float) * 1e-9
+    chunks = np.split(np.arange(len(stamps)), np.flatnonzero(np.diff(seconds) > 1.) + 1)
+    steps = []
+    for idx in chunks:
+        t = seconds[idx] - seconds[idx[0]]
+        grid = .5 * np.arange(1 + int(np.floor(2 * t[-1] + 1e-9)))
+        p = np.column_stack([np.interp(grid, t, axis) for axis in centers[idx].T])
+        steps.append(p[2:] - p[:-2])
+    return np.concatenate(steps)
+
+
+def speed_scale(c2w, timestamp_ns, speed_mps, stretch=30, *, time_based=False):
     """Scale that makes the median speed of the moving stretches equal `speed_mps`, and diagnostics.
 
     For hand-held walks: it needs no visible floor and no points, only a trajectory with one consistent scale.
@@ -124,18 +140,29 @@ def speed_scale(c2w, timestamp_ns, speed_mps, stretch=30):
     taken as standing still and left out.
     """
     centers = c2w[:, :3, 3]
-    seconds = np.asarray(timestamp_ns, np.float64) * 1e-9
-    if len(centers) <= stretch:
-        raise ValueError('speed scale needs more frames than one stretch')
-    starts = np.arange(0, len(centers) - stretch, stretch)
-    speeds = np.linalg.norm(centers[starts + stretch] - centers[starts], axis=1) / (seconds[starts + stretch] - seconds[starts])
+    details = {}
+    if time_based:
+        steps = _time_steps(centers, timestamp_ns)
+        speeds = np.linalg.norm(steps, axis=1)  # each step spans exactly one second
+        if len(steps) < 3:
+            raise ValueError('time-based speed needs at least three one-second intervals')
+        details.update(window_seconds=1., stride_seconds=.5)
+    else:
+        seconds = np.asarray(timestamp_ns, np.float64) * 1e-9
+        if len(centers) <= stretch:
+            raise ValueError('speed scale needs more frames than one stretch')
+        starts = np.arange(0, len(centers) - stretch, stretch)
+        steps = centers[starts + stretch] - centers[starts]
+        speeds = np.linalg.norm(steps, axis=1) / (seconds[starts + stretch] - seconds[starts])
     moving = speeds > 0.25 * np.percentile(speeds, 90)
+    if time_based and moving.sum() < 3:
+        raise ValueError('time-based speed needs at least three moving intervals')
     if not moving.any() or not np.median(speeds[moving]) > 0:
         raise ValueError('speed scale needs a moving camera')
     scale = speed_mps / float(np.median(speeds[moving]))
-    steps = centers[starts + stretch] - centers[starts]
     up, up_source = walk_up(c2w, steps[moving])
     return scale, dict(
+        **details,
         assumed_median_speed_mps=speed_mps,
         up_direction=up.tolist(),
         **up_source,
@@ -145,4 +172,41 @@ def speed_scale(c2w, timestamp_ns, speed_mps, stretch=30):
         stretches=int(len(speeds)),
         speed_assumed_mps_p10_p50_p90=np.percentile(speeds * scale, [10, 50, 90]).tolist(),
         path_length_assumed_m=float(np.linalg.norm(np.diff(centers, axis=0), axis=1).sum() * scale),
+    )
+
+
+def position_scale(c2w, frame_ids, timestamp_ns, track):
+    """Estimate just one length ratio. Neither reference directions nor individual poses replace visual estimates."""
+    with np.load(track, allow_pickle=False) as z:
+        if not {'frame_ids', 'timestamp_ns', 'position_m'}.issubset(z.files):
+            raise ValueError('position_track needs frame_ids, timestamp_ns and position_m')
+        ids, times, ref = z['frame_ids'], z['timestamp_ns'], z['position_m']
+    if (ids.ndim != 1 or len(ids) < 6 or ids.dtype.kind not in 'iu' or np.any(ids[1:] <= ids[:-1])
+            or times.shape != ids.shape or times.dtype.kind not in 'iu' or ref.shape != (len(ids), 3)
+            or ref.dtype.kind not in 'iuf' or not np.isfinite(ref).all()):
+        raise ValueError('position_track needs at least six ordered unique frames with finite metric positions')
+    idx = np.searchsorted(frame_ids, ids)
+    if (np.any(idx >= len(frame_ids)) or not np.array_equal(frame_ids[idx], ids)
+            or not np.array_equal(timestamp_ns[idx], times)):
+        raise ValueError('position_track frame IDs and timestamps must match registered images exactly')
+    # Bound pair memory for a dense sensor log. Sample in time order, never by agreement.
+    sample = np.linspace(0, len(ids) - 1, min(len(ids), 128), dtype=int)
+    x, y = c2w[idx[sample], :3, 3].astype(float), ref[sample].astype(float)
+    i, j = np.triu_indices(len(x), 1)
+    a = np.linalg.norm(x[i] - x[j], axis=1)
+    b = np.linalg.norm(y[i] - y[j], axis=1)
+    use = (a > 1e-10) & (b > 1e-6)
+    if not use.any():
+        raise ValueError('position_track has no usable baselines')
+    ratios = b[use] / a[use]
+    scale = float(np.median(ratios))
+    support = int(np.count_nonzero(np.abs(ratios / scale - 1.) <= .1))
+    if not np.isfinite(scale) or scale <= 0 or 3 * support < 2 * len(i):
+        raise ValueError('position_track lacks a consistent global scale (need 2/3 of baselines within 10%)')
+    up, source = walk_up(c2w, x[i[use]] - x[j[use]])
+    return scale, dict(
+        reference='position_track', measured=False, reference_frames=len(ids), sampled_frames=len(x),
+        baselines=len(i), supporting_baselines=support, sfm_units_to_assumed_meters=scale,
+        baseline_ratio_p10_p50_p90=np.percentile(ratios, [10, 50, 90]).tolist(),
+        up_direction=up.tolist(), **source,
     )

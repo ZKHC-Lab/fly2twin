@@ -2,8 +2,8 @@ import unittest
 
 import numpy as np
 
-from recon_core.fusion import (_PACK_BITS, confidence_mask, footprint_cloud, footprint_down_sample, footprint_levels, frame_points,
-                               gaussian_init_cloud, partners, voxel_down_sample)
+from recon_core.fusion import (_PACK_BITS, _auto_budget, confidence_mask, footprint_cloud, footprint_down_sample,
+                               footprint_levels, frame_points, gaussian_init_cloud, partners, voxel_down_sample)
 
 
 def reference_voxel(points, colors, voxel):
@@ -130,6 +130,75 @@ class FootprintCloudTest(unittest.TestCase):
         self.assertEqual((xyz.shape, rgb.shape, info['points']), ((0, 3), (0, 3), 0))
         xyz, rgb, _ = self.cloud(np.array([[1.0, 2.0, 3.0]]), np.array([0.0]))
         np.testing.assert_allclose(xyz, [[1.0, 2.0, 3.0]])
+
+
+class AutoFootprintTest(unittest.TestCase):
+    def setUp(self):
+        # Two identical walls; duplicate every observation to vary frame support without changing pixel count.
+        grid = np.indices((40, 40)).reshape(2, -1).T
+        wall = np.c_[grid, np.zeros(len(grid))]
+        self.points = np.repeat(np.stack([wall, wall + [0, 0, 100]]), 2, axis=0).reshape(-1, 3)
+        self.rgb = np.zeros_like(self.points, dtype=np.uint8)
+        self.n = len(wall)
+
+    def cloud(self, cap, scale=1, offsets=None):
+        return footprint_cloud(self.points * scale, self.rgb, np.full(len(self.points), scale), 'auto',
+                               frame_offsets=offsets if offsets is not None else [0, len(self.points)], max_gaussians=cap)
+
+    def test_budget_tracks_native_area_and_saturates(self):
+        budgets = [_auto_budget(n, None) for n in (0, 1234, 1000000, 2000000, 10000000)]
+        self.assertEqual(budgets[:3], [0, 1234, 1000000])
+        self.assertTrue(1000000 < budgets[3] < budgets[4] < 2000000)
+        self.assertEqual(_auto_budget(10000000, 50000), 50000)
+
+    def test_reobserving_small_scene_does_not_inflate_native_cloud(self):
+        points, colors, info = self.cloud(None)
+        self.assertEqual((info['points'], info['split_cells']), (2 * self.n, 0))
+        once = np.r_[0:self.n, 2*self.n:3*self.n]
+        native, rgb, _ = footprint_cloud(self.points[once], self.rgb[once], np.ones(len(once)), 0)
+        np.testing.assert_array_equal(points, native)
+        np.testing.assert_array_equal(colors, rgb)
+
+    def test_contrast_earns_splits_without_losing_coverage_or_changing_scale(self):
+        stripe = (self.points[:, 2] > 50) & (self.points[:, 0] % 2 == 1)
+        self.rgb[stripe] = 255
+        points, colors, info = self.cloud(1000)
+        self.assertEqual(len(points), info['budget'])
+        self.assertGreater(info['split_cells'], 0)
+        self.assertGreater(np.sum(points[:, 2] > 50), len(points) / 2)
+        self.assertEqual(np.max(colors), 255)
+        cells = np.floor(points / info['footprint_factor']).astype(int)
+        self.assertEqual(len(np.unique(cells, axis=0)), info['base_points'])
+        scaled, other, _ = self.cloud(1000, scale=8)
+        np.testing.assert_allclose(scaled / 8, points)
+        np.testing.assert_allclose(other, colors)
+
+    def test_frame_support_not_pixel_count_breaks_ties(self):
+        n = self.n
+        for offsets, favoured in [([0, n, 2*n, 4*n], 0), ([0, 2*n, 3*n, 4*n], 100)]:
+            points, _, info = self.cloud(1000, offsets=offsets)
+            self.assertGreater(np.sum(points[:, 2] == favoured), info['points'] / 2)
+        for bad in ([], [0, 1], [0, n, 0, 4*n]):
+            with self.assertRaisesRegex(ValueError, 'frame_offsets'):
+                self.cloud(1000, offsets=bad)
+
+    def test_suppressed_observations_have_no_parent(self):
+        points = np.array([[0., 0, 0], [0.5, 0, 0], [0.6, 0, 0], [3, 0, 0]])
+        parents = np.zeros(4, np.int32)
+        footprint_down_sample(points, points, [0, 0, 1, 1], 1., parents=parents)
+        np.testing.assert_array_equal(parents, [0, 0, -1, 1])
+
+    def test_tiny_caps_and_legacy_mode(self):
+        for cap in (4, 5, 8, 11, 20):
+            points, _, _ = self.cloud(cap)
+            self.assertTrue(4 <= len(points) <= cap)
+        args = self.points, self.rgb, np.ones(len(self.points)), 1000
+        old = footprint_cloud(*args)
+        explicit = footprint_cloud(*args, max_gaussians=4)
+        for a, b in zip(old[:2], explicit[:2]):
+            np.testing.assert_array_equal(a, b)
+        self.assertEqual(old[2], explicit[2])
+        self.assertGreater(len(explicit[0]), 4)
 
 
 class InitMaskAndRangeTest(unittest.TestCase):

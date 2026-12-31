@@ -728,6 +728,7 @@ class WebDashboardCore(PointCloudMixin, HttpServerMixin):
             "service_wall_time_sec": diagnostics.get("service_wall_time_sec"),
             "service_budget_sec": diagnostics.get("service_budget_sec"),
             "aux_coverage": bounded_text("aux_coverage"),
+            "capture_advice": bounded_text("capture_advice")[:256],
             "last_alignment_state": diagnostics.get(
                 "last_alignment_state", COORDINATE_MODEL_LOCAL_UNALIGNED
             ),
@@ -890,4 +891,3 @@ class WebDashboardCore(PointCloudMixin, HttpServerMixin):
     def last_command_result(self) -> dict:
         with self._lock:
             return dict(self._last_command_result)
-

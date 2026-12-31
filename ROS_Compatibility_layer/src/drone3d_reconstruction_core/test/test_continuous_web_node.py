@@ -389,6 +389,28 @@ class ContinuousWebNodeTest(unittest.TestCase):
         self.assertEqual(status["running_window"], 0)
         self.assertTrue(status["worker_running_active"])
 
+    def test_compact_advice_is_live_role_and_window_only_and_expires(self):
+        node = ContinuousWebNode(self.make_params(), service_proxy_factory=FakeServiceProxy)
+        self.addCleanup(node.shutdown)
+
+        def receive(role, window):
+            values = [KeyValue("capture_advice", "补拍：" + role),
+                      KeyValue("advice_scene", f"cs-saaaaaaaaaaaaaaaa-w{window}")]
+            item = DiagnosticStatus(name=f"drone3d/capture/{role}/input", values=values)
+            node._handle_diagnostics(DiagnosticArray(status=[item]))
+
+        def read():
+            return node.core.build_state(include_records=False)["status"]["capture_advice"]
+
+        with mock.patch("drone3d_reconstruction_core.continuous_web_node.time.monotonic", return_value=100.) as clock:
+            receive("down", 1)
+            receive("front", 0)
+            self.assertTrue(read().startswith("未知"))
+            receive("front", 1)
+            self.assertEqual(read(), "补拍：front")
+            clock.return_value = 103.
+            self.assertTrue(read().startswith("未知"))
+
     def test_node_not_ready_with_bad_params(self):
         node = ContinuousWebNode(
             {"web_host": "127.0.0.1"},

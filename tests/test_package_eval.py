@@ -140,7 +140,8 @@ def _cameras(scene):
     return path
 
 
-# Recorded from the code that added this test: the box scene above, CPU, 1 000 000-point cap (the 2 cm cloud fits).
+# Recorded from the code that added this test: the box scene above, CPU, then with a 1 000 000-point cap; the 2 cm cloud
+# fits under it, so the uncapped default (since 2026-12-21) gives the same cloud.
 ONBOARD = dict(  # LIO poses, revisit correction solved
     n=8487,
     p50=0.06576405465602875,
@@ -344,7 +345,7 @@ def test_frame_selection_and_unusable_input(scene, tmp_path):
     with pytest.raises(ValueError, match='lacks frames'):
         _run(scene, path='landing', poses=short)
     with pytest.raises(ValueError, match='max_points'):
-        _run(scene, path='onboard', max_points=10**7)
+        _run(scene, path='onboard', max_points=2)
 
 
 def test_changed_package_file_is_found_by_verify(scene, tmp_path):

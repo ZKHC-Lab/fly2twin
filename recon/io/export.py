@@ -42,7 +42,7 @@ def scene_bounds(points, lo=0.5, hi=99.5):
     )
 
 
-def export_scene(root, out, data, reference_drone=False, name=None, subtitle=None):
+def export_scene(root, out, data, reference_drone=False, name=None, subtitle=None, *, checkpoint_path=None):
     import torch
 
     # Do not silently reorient a full-SH model: its angular color basis also needs rotation.
@@ -50,12 +50,30 @@ def export_scene(root, out, data, reference_drone=False, name=None, subtitle=Non
         raise ValueError('Export requires a declared Z-up source world; align the whole scene before training')
     up, provenance = _scene_frame(root)
     z_up = bool(np.allclose(up, [0, 0, 1]))
+    if provenance.get('scale_assumption', {}).get('inertial', {}).get('up_accepted'):
+        gravity_source = 'Estimated from phone specific force and visual rotations; absolute heading is not observed'
+    elif 'scale_assumption' in provenance:
+        gravity_source = ('Estimated from the images (pose/report.json scale_assumption: floor-plane normal, '
+                          'gravity seen in the images, or the direction the image x axes turn about); '
+                          'viewers rotate world_up onto their vertical')
+    else:
+        gravity_source = 'Not inferred from images; Z-up is an input/display convention'
     cameras = camera_records(data)
     corridor = capture_corridor(data)
+    if checkpoint_path is not None:
+        # A separate post-processed model must use the source run's normalization.
+        checkpoint_path = Path(checkpoint_path)
+        checkpoint = torch.load(checkpoint_path, map_location='cpu', weights_only=True)
+        cfg = checkpoint['config']
+        if (not np.array_equal(cfg.get('normalization_center'), data['center'])
+                or cfg.get('meters_per_unit') != data['meters_per_unit']):
+            raise ValueError('Post-processed checkpoint normalization does not match the source scene')
     with np.load(root / 'fuse/initial.npz', allow_pickle=False) as z:
         write_ply(out / 'cloud.ply', point_vertices(z['points'], z['colors']))
         bounds = scene_bounds(z['points'])
-    checkpoint = torch.load(root / 'train/final.pt', map_location='cpu', weights_only=False)
+    if checkpoint_path is None:
+        checkpoint_path = root / 'train/final.pt'
+        checkpoint = torch.load(checkpoint_path, map_location='cpu', weights_only=False)
     splats = {k: v.detach().numpy() for k, v in checkpoint['splats'].items()}
     meters = data['meters_per_unit']
     center = np.asarray(data['center'])
@@ -134,11 +152,7 @@ def export_scene(root, out, data, reference_drone=False, name=None, subtitle=Non
                 world_up=up,
                 handedness='right',
                 quaternion_order='wxyz',
-                gravity_alignment=(
-                    'Not inferred from images; Z-up is an input/display convention'
-                    if 'scale_assumption' not in provenance
-                    else 'Estimated from the images (pose/report.json scale_assumption: floor-plane normal, gravity seen in the images, or the direction the image x axes turn about); viewers rotate world_up onto their vertical'
-                ),
+                gravity_alignment=gravity_source,
                 basis_change='Transform positions, Gaussian orientations and cameras together with a proper rigid transform',
                 sh_basis='source world; inverse-rotate lookup directions for a viewer basis change, or rotate SH bands when baking',
             ),
@@ -164,7 +178,7 @@ def export_scene(root, out, data, reference_drone=False, name=None, subtitle=Non
                 description=PREVIEW_WARNING,
                 view_dependent_color_lost=True,
             ),
-            checkpoint=str((root / 'train/final.pt').resolve()),
+            checkpoint=str(checkpoint_path.resolve()),
             checkpoint_coordinates='normalized',
             world_from_normalized=dict(center=data['center'], meters_per_unit=meters),
             gaussian_count=len(points),

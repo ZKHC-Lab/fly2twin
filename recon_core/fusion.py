@@ -5,7 +5,8 @@ Two clouds with different aims come out of the same per-frame depth:
 * the delivered cloud (``colored_cloud``): accurate rather than complete, rules below;
 * the cloud Gaussians start from (``gaussian_init_cloud``): complete rather than accurate. Pixels above the
   20th confidence percentile, no depth range, the same multiview check; one point per cell as large as the
-  pixel footprint at the point's depth, so far surfaces stay and do not crowd out near ones. The cells are
+  pixel footprint at the point's depth before budgeting. Auto mode reserves room to split well-observed
+  detail after global coarsening. The cells are
   relative to the scene (``footprint_levels``), not to metres. The multiview check itself still assumes metres:
   neighbours are views within 1.5 m, preferably 0.3 m apart, and points closer than 0.1 m to a neighbour are
   not compared.
@@ -15,8 +16,8 @@ Rules of the delivered cloud:
 Rules: keep pixels above the frame's confidence median and off depth edges;
 reproject the stride-2 source grid into the symmetric union of each view's top six neighbours (within 1.5 m, < 30 deg); a
 neighbour supports it when |log depth ratio| < 0.03; keep pixels supported by
-min(2, max(views that see it, 1)), with 0.3 m < depth < 4 m; stride 2; 2 cm voxels,
-enlarged until the cloud fits ``max_points``.
+min(2, max(views that see it, 1)), with 0.3 m < depth < 4 m; stride 2; 2 cm voxels.
+No point cap by default: the voxel is enlarged only when a caller asks for at most ``max_points``.
 """
 
 import numpy as np
@@ -187,13 +188,14 @@ def cloud_from_frames(points, colors, max_points):
     return adaptive_cloud(*voxel_down_sample(join(points), join(colors), VOXEL_M), max_points)
 
 
-def colored_cloud(ids, poses, K, depth, good, image_paths, max_points=1000000, points_of=None, image_of=None):
+def colored_cloud(ids, poses, K, depth, good, image_paths, max_points=0, points_of=None, image_of=None):
     """Fused metric cloud of frames ``ids``.
 
     ``poses`` camera-to-world (N, 4, 4); ``K`` intrinsics at the depth
     resolution (N, 3, 3); ``depth`` metric (N, H, W), may be a read-only mmap;
     ``good`` boolean masks (N, H, W); ``image_paths`` maps str(frame id) to RGB,
-    read one frame at a time. ``max_points`` 0 keeps the 2 cm cloud.
+    read one frame at a time. ``max_points`` 0 (default) keeps every 2 cm voxel; a positive
+    value enlarges the voxel until the cloud has at most that many points.
     ``points_of`` and ``image_of`` replace ``frame_points`` and ``frame_image``
     (same arguments and results; the offline pipeline passes GPU versions).
     Returns (xyz, rgb in [0, 1], info dict with voxel_m, points_2cm, points).
@@ -227,7 +229,7 @@ def footprint_levels(sizes):
     return np.round(np.log2(sizes / base)).astype(np.int64), base
 
 
-def footprint_down_sample(points, colors, levels, base, factor=1.0):
+def footprint_down_sample(points, colors, levels, base, factor=1.0, parents=None):
     """One point per cubic cell of edge ``factor * base * 2**level`` (``footprint_levels``): mean position and colour.
 
     Levels are filled from fine to coarse, and a coarse cell stays empty where a finer level already put a point, so a
@@ -239,8 +241,11 @@ def footprint_down_sample(points, colors, levels, base, factor=1.0):
     level whose points span 2**21 cells or more is merged into the next coarser one, so a far outlier coarsens only its
     own level.
     ``colors`` may be uint8. Returns (xyz float64, rgb float64 in the unit of ``colors``).
+    If requested, write each input's output row to ``parents`` (-1 for suppressed coarse observations).
     """
     points = np.asarray(points)
+    if parents is not None:
+        parents.fill(-1)
     if not len(points):
         return np.empty((0, 3)), np.empty((0, 3))
     levels = np.array(levels, np.int64)
@@ -272,6 +277,8 @@ def footprint_down_sample(points, colors, levels, base, factor=1.0):
         if len(keys):
             _, inverse, counts = np.unique(keys, return_inverse=True, return_counts=True)
             inverse, n = inverse.reshape(-1), len(counts)
+            if parents is not None:
+                parents[chosen] = len(finer) + inverse
             rgb = colors[chosen]
             kept_xyz.append(np.stack([np.bincount(inverse, xyz[:, k], n) for k in range(3)], 1) / counts[:, None])
             kept_rgb.append(np.stack([np.bincount(inverse, rgb[:, k], n) for k in range(3)], 1) / counts[:, None])
@@ -281,20 +288,104 @@ def footprint_down_sample(points, colors, levels, base, factor=1.0):
     return np.concatenate(kept_xyz), np.concatenate(kept_rgb)
 
 
-def footprint_cloud(points, colors, sizes, max_points):
-    """``footprint_down_sample`` with the smallest factor >= 1 (found by enlarging) that fits ``max_points`` (0: factor 1)."""
-    if max_points < 0:
+def _auto_budget(native, max_gaussians):
+    """Keep small clouds intact, then smoothly approach the two-million initialisation ceiling."""
+    ceiling = 2_000_000
+    budget = min(native, round(ceiling * native / (native + ceiling // 2)))
+    if max_gaussians is not None:
+        if max_gaussians < 4:
+            raise ValueError('max_gaussians must be at least 4')
+        budget = min(budget, max_gaussians)
+    return budget
+
+
+def _split_cells(points, colors, sizes, parents, offsets, xyz, rgb, extra):
+    """Spend one additional point per selected cell. Never borrow from a suppressed level or another cell."""
+    n = len(xyz)
+    views = np.zeros(n, np.int32)
+    for start, stop in zip(offsets, offsets[1:]):
+        cells = np.unique(parents[start:stop])
+        views[cells[cells >= 0]] += 1  # one vote per source frame, not per pixel
+
+    rows = np.flatnonzero(parents >= 0)
+    group = parents[rows].astype(np.intp)
+    count = np.bincount(group, minlength=n)
+    # Split through the centroid along the widest axis. Only one coordinate's residuals at a time.
+    variance = np.empty((n, 3))
+    for k in range(3):
+        delta = points[rows, k] - xyz[group, k]
+        variance[:, k] = np.bincount(group, delta * delta, n) / count
+    axis = variance.argmax(axis=1)[group]
+    high = points[rows, axis] > xyz[group, axis]
+    footprint = np.bincount(group, sizes[rows], n) / count
+    del delta, axis, variance
+    rows, group = rows[high], group[high]
+    upper = np.bincount(group, minlength=n)
+    lower = count - upper
+
+    def halves(values, mean):
+        sums = np.stack([np.bincount(group, values[rows, k], n) for k in range(3)], 1)
+        low = (mean * count[:, None] - sums) / np.maximum(lower, 1)[:, None]
+        return low, sums / np.maximum(upper, 1)[:, None]
+
+    low_xyz, high_xyz = halves(points, xyz)
+    low_rgb, high_rgb = halves(colors, rgb)
+    # Prefer balanced, spatially distinct groups. Colour only matters if it differs *across* the split.
+    spread = np.linalg.norm(low_xyz - high_xyz, axis=1) / np.maximum(footprint, 1e-12)
+    contrast = np.linalg.norm(low_rgb - high_rgb, axis=1) / 255.0  # byte RGB
+    balance = 2 * np.sqrt(lower.astype(float) * upper) / count
+    score = spread * balance * (1 + contrast) * (views / (views + 2.0))
+    selected = np.flatnonzero(score > 0)
+    selected = selected[np.argsort(-score[selected], kind='stable')[:extra]]
+    xyz[selected], rgb[selected] = low_xyz[selected], low_rgb[selected]
+    return np.concatenate((xyz, high_xyz[selected])), np.concatenate((rgb, high_rgb[selected]))
+
+
+def footprint_cloud(points, colors, sizes, max_points, *, frame_offsets=None, max_gaussians=None):
+    """Enlarge cells to fit an integer cap (0: native). 'auto' needs byte RGB and per-frame point offsets."""
+    auto = max_points == 'auto'
+    if not auto and max_points < 0:
         raise ValueError("max_points must be nonnegative (zero disables adaptation)")
     levels, base = footprint_levels(sizes) if len(points) else (np.empty(0, np.int64), 1.0)
     factor = 1.0
     xyz, rgb = footprint_down_sample(points, colors, levels, base, factor)
+    info, parents = {}, None
+    if auto:
+        native = len(xyz)
+        # Native cells measure observed surface at the available resolution, not path length or bounding volume.
+        budget = _auto_budget(native, max_gaussians)
+        reserve = min(round(0.15 * budget), native - budget, max(0, budget - 4))
+        max_points = budget - reserve
+        info.update(mode='auto', native_points=native, budget=budget, max_gaussians=max_gaussians)
+        if native > budget:
+            frame_offsets = np.asarray(frame_offsets)
+            if (frame_offsets.ndim != 1 or frame_offsets.size < 2 or frame_offsets.dtype.kind not in 'iu'
+                    or frame_offsets[0] != 0 or frame_offsets[-1] != len(points)
+                    or np.any(frame_offsets[1:] < frame_offsets[:-1])):
+                raise ValueError('auto needs frame_offsets spanning all observations')
+            parents = np.empty(len(points), np.int32)
     while max_points and len(xyz) > max_points:
+        previous = factor
         factor *= max(1.03, (len(xyz) / max_points) ** 0.5)
-        xyz, rgb = footprint_down_sample(points, colors, levels, base, factor)
-    return xyz, rgb, dict(footprint_factor=factor, footprint_base=base, candidates=len(points), points=len(xyz))
+        new_xyz, new_rgb = footprint_down_sample(points, colors, levels, base, factor, parents)
+        if auto and len(new_xyz) < 4:
+            # A tiny hard cap and a grid-aligned cloud can jump straight from >cap to <4 (untrainable).
+            keep = np.linspace(0, len(xyz) - 1, min(len(xyz), budget), dtype=int)
+            xyz, rgb, factor, parents = xyz[keep], rgb[keep], previous, None
+            info['grid_fallback'] = True
+            break
+        xyz, rgb = new_xyz, new_rgb
+    if auto:
+        info['base_points'] = len(xyz)
+        if parents is not None and len(xyz) < budget:
+            xyz, rgb = _split_cells(np.asarray(points), colors, np.asarray(sizes), parents, frame_offsets,
+                                    xyz, rgb, budget - len(xyz))
+        info['split_cells'] = len(xyz) - info['base_points']
+    return xyz, rgb, dict(footprint_factor=factor, footprint_base=base, candidates=len(points), points=len(xyz), **info)
 
 
-def gaussian_init_cloud(ids, poses, K, depth, good, image_paths, max_points=1000000, points_of=None, image_of=None):
+def gaussian_init_cloud(ids, poses, K, depth, good, image_paths, max_points=1000000, points_of=None, image_of=None,
+                        max_gaussians=None):
     """Cloud to initialize Gaussians from: complete rather than accurate (see the module docstring).
 
     Arguments as ``colored_cloud``; ``good`` are the masks of ``confidence_mask(..., INIT_CONFIDENCE_PERCENTILE)``.
@@ -309,9 +400,11 @@ def gaussian_init_cloud(ids, poses, K, depth, good, image_paths, max_points=1000
         points.append(xyz.astype(np.float32))
         colors.append(image_of(image_paths[str(frame)], H, W)[keep][:, ::-1])  # uint8 RGB until averaged
         sizes.append((np.asarray(depth[i])[::STRIDE, ::STRIDE][keep] * (STRIDE / K[i, 0, 0])).astype(np.float32))
-    if not points or not sum(map(len, points)):
-        return np.empty((0, 3)), np.empty((0, 3)), dict(footprint_factor=1.0, footprint_base=1.0, candidates=0, points=0)
+    offsets = np.cumsum([0] + [len(p) for p in points])
+    if not points:
+        return footprint_cloud(np.empty((0, 3)), np.empty((0, 3)), np.empty(0), max_points,
+                               frame_offsets=offsets, max_gaussians=max_gaussians)
     join = lambda arrays: arrays[0] if len(arrays) == 1 else np.concatenate(arrays)
     points, colors, sizes = join(points), join(colors), join(sizes)
-    xyz, rgb, info = footprint_cloud(points, colors, sizes, max_points)
+    xyz, rgb, info = footprint_cloud(points, colors, sizes, max_points, frame_offsets=offsets, max_gaussians=max_gaussians)
     return xyz, rgb / 255.0, info

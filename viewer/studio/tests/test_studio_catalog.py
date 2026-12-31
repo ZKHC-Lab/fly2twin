@@ -372,6 +372,22 @@ class StudioCatalogTests(unittest.TestCase):
         self.assertEqual(manifest["units"], "unknown")
         self.assertEqual(manifest["cloud"], "cloud.ply")
 
+    def test_opening_override_stays_in_memory_and_must_be_a_training_camera(self):
+        scene = write_scene(self.root / 'export') / 'scene.json'
+        original = scene.read_bytes()
+        config = self.root / 'studio.json'
+        for frame in (None, False, 8, 7):
+            config.write_text(json.dumps({'methods': [{'id': 'site', 'scene': 'export', 'opening_frame': frame}]}))
+            if frame != 7:
+                with self.assertRaisesRegex(ValueError, 'opening_frame'):
+                    studio_server.build_catalog([], config=config)
+                continue
+            catalog, resources = studio_server.build_catalog([], config=config)
+            base = self.serve(catalog, resources)
+            manifest = json.loads(fetch(base, catalog['assets'][0]['manifest'])[2])
+            self.assertEqual(manifest['studio_opening_frame'], frame)
+            self.assertEqual(scene.read_bytes(), original)
+
     def test_mixed_point_cloud_and_export(self):
         cloud = self.root / "plain.ply"
         write_ply(cloud, [("float", n) for n in ("x", "y", "z")] +

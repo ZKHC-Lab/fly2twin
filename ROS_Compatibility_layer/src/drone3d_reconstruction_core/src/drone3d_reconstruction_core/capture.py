@@ -839,6 +839,9 @@ class CaptureSession:
         self._stale_remaining_sec: float | None = None
         # Sample RGB immediately. Wait only for its right odometry bracket.
         self._pending_frames = deque()
+        # References only, never RGB/depth. Diagnostics consumes the tail outside the capture lock.
+        self._advice_frames = deque(maxlen=32)
+        self._advice_mount = None
         self.keyframe_skipped = 0
         self._last_keyframe = None  # (stamp_ns, position, quaternion_xyzw) of the last written posed frame
 
@@ -991,6 +994,7 @@ class CaptureSession:
                     "selected image interval exceeded configured tolerance: "
                     f"{interval_ms} ms > {allowed_ms} ms"
                 )
+        self._advice_frames.append((frame, auxiliary.odometry, self._advice_mount))
         if self._feedback_callback is not None:
             try:
                 self._feedback_callback(frame, self._monotonic())
@@ -1132,7 +1136,10 @@ class CaptureSession:
                 or entry["parent_frame_id"] in self._relevant_tf_frames
                 or entry["child_frame_id"] in self._relevant_tf_frames
             ):
-                self.writer.add_transform(entry)
+                stored = self.writer.add_transform(entry)
+                if (static and entry["parent_frame_id"] == self.config.body_frame_id
+                        and entry["child_frame_id"] == self.config.camera_frame_id):
+                    self._advice_mount = entry if stored else None
 
     def _on_auxiliary_error_locked(self, source: str, error: BaseException) -> None:
         """登记辅助源错误：只计数，绝不转成整窗失败。"""
@@ -1249,6 +1256,8 @@ class CaptureSession:
         last = self.sampler.last_selected
         return {
             "stage": "active",
+            "scene_id": self.goal.scene_id,
+            "advice_frames": tuple(self._advice_frames),
             "received_images": self.received_images,
             "skipped_images": self.skipped_images,
             "selected_frames": self.writer.frame_count,

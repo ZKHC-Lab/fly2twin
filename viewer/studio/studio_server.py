@@ -39,7 +39,7 @@ MANIFEST_SCHEMA = "studio-catalog/v1"
 # 工作台自己的静态文件；只按文件名登记，不做目录遍历。
 STUDIO_FILES = {"studio.html", "studio.mjs", "studio.css", "studio-ui.mjs",
                 "surface.html", "surface.mjs", "surface-core.mjs", "surface-render.mjs",
-                "tour-core.mjs", "studio-tour.mjs", "studio-tour.css"}
+                "tour-core.mjs", "studio-tour.mjs", "studio-tour.css", "scene-navigation.mjs"}
 # 旧点云视口的模块仍从根路径取；/points.html 用旧 index.html，旧入口继续可用。
 LEGACY_FILES = {"index.html", "compare.html", "compare.js", "ply-core.mjs", "ply-worker.js",
                 "points-camera.mjs", "points-coords.mjs",
@@ -458,6 +458,14 @@ def _load_export(directory, *, preview_points, up_axis, used_methods, used_asset
             cloud_method["trajectory_counts"] = serve.trajectory_counts(document_trajectory)
 
     manifest = _scene_manifest(document, directory, files, preferred_rel, preferred, gauss, cloud_rel)
+    # Only a per-viewer override. Never rewrite the export or invent a camera pose.
+    if 'opening_frame' in entry:
+        first = entry['opening_frame']
+        corridor = manifest.get('capture_corridor', {})
+        if (type(first) is not int or first not in corridor.get('training_frame_ids', [])
+                or first not in corridor.get('frame_ids', [])):
+            raise ValueError('opening_frame 必须是该场景已有的训练帧号')
+        manifest['studio_opening_frame'] = first
     if identity is not None and not cloud_method:
         if identity in used_assets:
             raise ValueError(f"asset id 重复：{identity}")

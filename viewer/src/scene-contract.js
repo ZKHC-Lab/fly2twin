@@ -46,13 +46,14 @@ export async function loadSceneContract(url) {
     const K = record?.K, resolution = record?.resolution;
     return Array.isArray(K) && K.length === 3 &&
       K.every(row => Array.isArray(row) && row.length === 3 && row.every(Number.isFinite)) &&
-      K[0][0] > 0 && K[1][1] > 0 &&
+      K[0][0] > 0 && K[1][1] > 0 && K[2][0] === 0 && K[2][1] === 0 && K[2][2] === 1 &&
       Array.isArray(resolution) && resolution.length === 2 &&
       resolution.every(v => Number.isFinite(v) && v > 0);
   };
   const first = captureCameras.find(c=>trained.has(c.frame_id)) ?? null;
   const calibrated = usableCalibration(first) ? first : null;
   const viewFrameIds = corridor.frame_ids.filter(id => trained.has(id));
+  const byFrame = new Map(captureCameras.filter(usableCalibration).map(c => [c.frame_id, c]));
   // Optional world_up for sources that are not Z-up (e.g. image-only SfM): rotate it onto the viewer's +Y.
   const up = scene.world_up ?? scene.coordinates?.world_up ?? [0, 0, 1];
   const rotation = (up[0] === 0 && up[1] === 0 && up[2] > 0) ? null
@@ -64,13 +65,18 @@ export async function loadSceneContract(url) {
   const rawMargin = new URLSearchParams(location.search).get('margin');
   const parsedMargin = rawMargin === null ? 1.5 : Number(rawMargin);
   const margin = Number.isFinite(parsedMargin) && parsedMargin >= 0 ? parsedMargin : 1.5;
-  const box = scene.bounds
+  const extents = scene.bounds
     ? new THREE.Box3().setFromPoints([0,1,2,3,4,5,6,7].map(i => toViewer([0,1,2].map(j =>
-        (i >> j) & 1 ? scene.bounds.max[j] : scene.bounds.min[j])))).expandByScalar(margin)
+        (i >> j) & 1 ? scene.bounds.max[j] : scene.bounds.min[j]))))
     : new THREE.Box3().setFromPoints(views.map(v => toViewer(v.position))).expandByScalar(1);
+  const box = extents.clone().expandByScalar(scene.bounds ? margin : 0);
+  // Fit must include the markers even when some cameras are outside the cloud.
+  // Keep this separate from the movement limits, which include a safety margin.
+  for (const v of views) extents.expandByPoint(toViewer(v.position));
   // The opening view stands in free space: keep 0.5 units around it inside the bounds, so it is not pushed when the
   // cloud alone ends before it (other training cameras do not widen the bounds).
-  const initial = scene.initial_view ?? openView(views);
+  const selected = viewFrameIds.indexOf(scene.studio_opening_frame);
+  const initial = selected >= 0 ? views[selected] : (scene.initial_view ?? openView(views));
   if (scene.bounds)
     box.union(new THREE.Box3().setFromCenterAndSize(toViewer(initial.position), new THREE.Vector3(1, 1, 1)));
   return {id:scene.id ?? 'scene', name:scene.name || '重建场景', subtitle:scene.subtitle, type:'splat', up:'Z',
@@ -82,10 +88,12 @@ export async function loadSceneContract(url) {
     initial, speed:.3, gsStrict:true,
     corridorRadius:corridor.recommended_max_distance,
     angleLimitDeg:corridor.recommended_max_angle_deg,
-    captureCalibration:calibrated ?? undefined,
+    captureCalibration:byFrame.get(scene.studio_opening_frame ?? initial.frame_id) ?? calibrated ?? undefined,
     captureCalibrationStatus: calibrated ? 'calibrated' : first ? 'missing-K' : 'missing-camera',
     captureCameras,
+    viewCalibrations:viewFrameIds.map(id => byFrame.get(id) ?? calibrated),
     viewFrameIds,
+    displayBounds:{min:extents.min.toArray(),max:extents.max.toArray()},
     manifestUrl:absolute.href,
     trajectoryData:{path:views, coverage:views.map(v=>v.position),coverageViews:views,fps:30},
     navigationData:{bounds:{min:box.min.toArray(),max:box.max.toArray()},

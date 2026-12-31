@@ -1,7 +1,7 @@
 from pathlib import Path
 import pytest
 import yaml
-from recon.config import validate
+from recon.config import init_point_limit, validate
 
 BASE = dict(manifest='frames.json', output='out')
 
@@ -11,10 +11,10 @@ BASE = dict(manifest='frames.json', output='out')
     [
         (dict(colour=1), r'unknown key colour \(the top level allows manifest, video'),
         (dict(train=dict(stepz=10)), r'unknown key train\.stepz \(train allows seed, resolution'),
-        (dict(fusion=dict(revist=True)), r'unknown key fusion\.revist \(fusion allows max_points, init_max_points, revisit, gpu, scale_mode\)'),
+        (dict(fusion=dict(revist=True)), r'unknown key fusion\.revist \(fusion allows max_points, init_max_points, revisit, gpu, scale_mode, init_block_size, init_block_overlap\)'),
         (
             dict(pose=dict(metric=dict(height_m=1.4))),
-            r'unknown key pose\.metric\.height_m \(pose\.metric allows camera_height_m, speed_mps, up_from\)',
+            r'unknown key pose\.metric\.height_m \(pose\.metric allows camera_height_m, speed_mps, time_based, position_track, up_from, luma_imu\)',
         ),
         (dict(fusion=True), r'fusion must be a mapping'),
     ],
@@ -22,6 +22,33 @@ BASE = dict(manifest='frames.json', output='out')
 def test_unknown_keys_are_rejected(extra, message):
     with pytest.raises(ValueError, match=message):
         validate(dict(BASE, **extra))
+
+
+@pytest.mark.parametrize('limit', [True, None, 3, 5000001, 4.5, 'automatic'])
+def test_invalid_init_limit(limit):
+    with pytest.raises(ValueError, match='fusion.init_max_points'):
+        validate(dict(BASE, fusion=dict(init_max_points=limit)))
+
+
+def test_init_limit_defaults_and_overrides():
+    assert init_point_limit({}) == 300000
+    assert init_point_limit(dict(max_points=4500)) == 4500
+    assert init_point_limit(dict(max_points=4500, init_max_points='auto')) == 'auto'
+    assert init_point_limit(dict(init_max_points='1000000')) == 1000000
+    assert init_point_limit(dict(init_max_points=5000000)) == 5000000
+
+
+def test_spatial_initialization_requires_an_explicit_auto_budget_and_valid_halo():
+    cfg = dict(BASE, pose=dict(provider='external'))
+    opts = dict(init_max_points='auto', init_block_size=2)
+    validate(dict(cfg, fusion=opts))
+    for bad in [dict(init_block_size=2), dict(init_max_points='auto', init_block_overlap=0.01),
+                *(dict(opts, init_block_size=v) for v in (False, 0, -1, float('inf'), '2')),
+                *(dict(opts, init_block_overlap=v) for v in (True, None, -1, 1, float('nan')))]:
+        with pytest.raises(ValueError, match='fusion.init_block'):
+            validate(dict(cfg, fusion=bad))
+    with pytest.raises(ValueError, match='train.init_cloud'):
+        validate(dict(cfg, fusion=opts, train=dict(init_cloud='delivered')))
 
 
 def test_known_keys_pass():
@@ -82,3 +109,12 @@ def test_gpu_cache_gb_is_a_size(value):
     with pytest.raises(ValueError, match='train.gpu_cache_gb'):
         validate(dict(manifest='m.json', output='out', train=dict(gpu_cache_gb=value)))
     validate(dict(manifest='m.json', output='out', train=dict(gpu_cache_gb=0)))
+
+
+@pytest.mark.parametrize('key', ['checkpoint_every', 'debug_save_every'])
+def test_model_save_intervals(key):
+    for value in (-1, True, 0.5, '2000', None):
+        with pytest.raises(ValueError, match='train.' + key):
+            validate(dict(manifest='m.json', output='out', train={key: value}))
+    for value in (0, 2000):
+        validate(dict(manifest='m.json', output='out', train={key: value}))

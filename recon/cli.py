@@ -1,29 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
 import argparse
-from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sys
 import yaml
-from .pipeline import run, STAGES
+from ._cli_events import EventLog
+from .pipeline import file_inputs, run, STAGES
 
 
-class EventLog:
-    """`recon run --events FILE`: one JSON object per line, flushed as it happens (SCENE_PACKAGE.md)."""
+def _reserved(args, cfg):
+    yield args.config
+    if args.package:
+        yield args.package
+        yield args.package.with_name(args.package.name + '.partial')
+    if cfg.get('output'):
+        yield cfg['output']
+        yield Path(cfg['output']) / 'latest.json'
+    if any(cfg.get(k) for k in ('video', 'delivery', 'manifest')):
+        yield from file_inputs(cfg)
+    route = cfg.get('eval', {}).get('route_manifest')
+    if route:
+        from .io.common import load_manifest
 
-    def __init__(self, path):
-        self.stream = open(path, 'w', encoding='utf-8') if path else None
-
-    def __call__(self, event, **fields):
-        if self.stream is None:
-            return
-        time = datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
-        self.stream.write(json.dumps(dict(event=event, time=time, **fields), ensure_ascii=False) + '\n')
-        self.stream.flush()
-
-    def close(self):
-        if self.stream is not None:
-            self.stream.close()
+        yield route
+        for frame in load_manifest(route)['frames']:
+            yield frame['path']
 
 
 def main():
@@ -67,8 +68,8 @@ def main():
         pk.add_argument(
             '--max-points',
             type=int,
-            default=1000000,
-            help='cap of the delivered cloud, as the export (default 1000000; 0 keeps the 2 cm cloud)',
+            default=0,
+            help='point cap of the evaluated cloud (default 0: every 2 cm voxel, as the export)',
         )
         pk.add_argument('--frames', type=Path, help='.npy/.npz (frame_ids) to keep only these package frames')
         pk.add_argument(
@@ -166,12 +167,18 @@ def main():
         for key in keys:
             if cfg.get(section, {}).get(key):
                 cfg[section][key] = str((base / Path(cfg[section][key]).expanduser()).resolve())
+    metric = cfg.get('pose', {}).get('metric', {})
+    if isinstance(metric, dict) and isinstance(metric.get('position_track'), str) and metric['position_track'].strip():
+        metric['position_track'] = str((base / Path(metric['position_track']).expanduser()).resolve())
     if args.package:
         if (args.only or args.through) != 'export':
             p.error('--package needs the export stage: drop --through, or use --only export')
         if args.package.exists():
             p.error(f'--package {args.package} exists; remove it or choose another file')
-    events = EventLog(args.events)
+    try:
+        events = EventLog(args.events, _reserved(args, cfg))
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
+        p.error(f'--events {args.events}: {exc}')
 
     def progress(record):
         events(**record)

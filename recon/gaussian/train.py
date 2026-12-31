@@ -123,6 +123,7 @@ def train(data, out, folder, image, settings):
         depth_loss=dict(
             pearson='1-Pearson(1/expected_optical_z_m,1/prior_depth_m), per frame',
             log='mean |log(expected_optical_z_m) - log(prior_depth_m)|, per frame',
+            surface='log depth + near-side hinge at 0.9 + 0.5 log slope L1 within 1.03 depth ratio',
         )[depth_form],
         prior_resize='native scaled depth bilinear; good nearest; finite positive depth',
         scene_scale=data['scene_scale'],
@@ -150,6 +151,7 @@ def train(data, out, folder, image, settings):
     # Every `checkpoint_every` steps the whole training state goes to checkpoint.pt (one file, replaced each time,
     # deleted when training ends). A train stage that stopped with one in its folder continues from it.
     every = int(settings.get('checkpoint_every', 10000))
+    debug_every = int(settings.get('debug_save_every', 0))
     visits, counts, first, before = np.zeros(len(train_ids), np.int64), {}, 0, 0.0
     if (out / CHECKPOINT).is_file():
         saved = torch.load(out / CHECKPOINT, map_location='cpu', weights_only=False)
@@ -195,6 +197,26 @@ def train(data, out, folder, image, settings):
         rgb = image(frame, w, h)
         d, mask = prior(index) if depth_lambda else (None, None)
         return local, index, frame, rgb, d, mask, int(mask.sum()) if depth_lambda else 0
+
+    def save_model(path, completed, cpu_splats):
+        stats = dict(
+            gpu_cache_gb=round(cache_gb, 1),
+            gpu_cached_frames=len(cached),
+            gpu_cached_gib=round(cached_bytes / 2**30, 2),
+            completed_steps=completed,
+            train_seconds=time.perf_counter() - start,
+            final_gaussians=len(splats['means']),
+            train_frames=len(train_ids),
+            test_frames=len(data['test_indices']),
+            min_frame_visits=int(visits.min()),
+            max_frame_visits=int(visits.max()),
+            **memory_stats(),
+        )
+        if first:
+            stats['resumed_from_step'] = first
+        pose_state = None if camera is None else dict(values=camera.values.detach().cpu(), frame_ids=data['frame_ids'][train_ids])
+        save_checkpoint(path, dict(splats=cpu_splats, pose=pose_state, affine=None, config=config, stats=stats))
+        return stats
 
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
@@ -262,14 +284,22 @@ def train(data, out, folder, image, settings):
             )
             dump(out / 'progress.json', row)
             print(json.dumps(row), flush=True)
-        if every and (step + 1) % every == 0 and step + 1 < steps:
+        completed = step + 1
+        resume_due = every and completed % every == 0 and completed < steps
+        debug_due = debug_every and completed % debug_every == 0 and completed < steps
+        if resume_due or debug_due:
+            cpu_splats = {k: v.detach().cpu() for k, v in splats.items()}
+        if debug_due:
+            (out / 'debug').mkdir(exist_ok=True)
+            save_model(out / 'debug' / f'step_{completed:06d}.pt', completed, cpu_splats)
+        if resume_due:
             # The loader draws the order ahead of training: keep the generator state of the next step's epoch.
             following = (step + 1) // len(train_ids)
             save_checkpoint(out / CHECKPOINT, dict(
                 step=step + 1,
                 seconds=time.perf_counter() - start,
                 config=config,
-                splats={k: v.detach().cpu() for k, v in splats.items()},
+                splats=cpu_splats,
                 optimizers={k: o.state_dict() for k, o in optimizers.items()},
                 scheduler=scheduler.state_dict(),
                 strategy_state={k: v.detach().cpu() if torch.is_tensor(v) else v for k, v in state.items()},
@@ -283,41 +313,17 @@ def train(data, out, folder, image, settings):
                 visits=visits.copy(),
                 counts=dict(counts),
             ))
+        if resume_due or debug_due:
+            del cpu_splats
     torch.cuda.synchronize()
-    stats = dict(
-        gpu_cache_gb=round(cache_gb, 1),
-        gpu_cached_frames=len(cached),
-        gpu_cached_gib=round(cached_bytes / 2**30, 2),
-        completed_steps=steps,
-        train_seconds=time.perf_counter() - start,
-        final_gaussians=len(splats['means']),
-        train_frames=len(train_ids),
-        test_frames=len(data['test_indices']),
-        min_frame_visits=int(visits.min()),
-        max_frame_visits=int(visits.max()),
-        **memory_stats(),
-    )
-    if first:
-        stats['resumed_from_step'] = first
+    stats = save_model(out / 'final.pt', steps, {k: v.detach().cpu() for k, v in splats.items()})
     dump(out / 'train_stats.json', stats)
     dump(out / 'prior_pixels.json', counts)
-    pose_state = None
     if camera is not None:
         with torch.no_grad():
             optimized = camera(data['c2w'][train_ids], slice(None)).cpu().numpy()
         optimized[:, :3, 3] = optimized[:, :3, 3] * data['meters_per_unit'] + np.asarray(data['center'])
         np.savez(out / 'optimized_poses.npz', frame_ids=data['frame_ids'][train_ids], c2w=optimized)
-        pose_state = dict(values=camera.values.detach().cpu(), frame_ids=data['frame_ids'][train_ids])
-    torch.save(
-        dict(
-            splats={k: v.detach().cpu() for k, v in splats.items()},
-            pose=pose_state,
-            affine=None,
-            config=config,
-            stats=stats,
-        ),
-        out / 'final.pt',
-    )
     np.savez(out / 'train_visits.npz', frame_ids=data['frame_ids'][train_ids], visits=visits)
     for name in (CHECKPOINT, CHECKPOINT + '.tmp'):
         (out / name).unlink(missing_ok=True)

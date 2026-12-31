@@ -15,7 +15,7 @@ train:
   aniso_lambda: 0.1
   seed: 42
 fusion:
-  max_points: 1000000
+  init_max_points: 1000000  # 3DGS start cloud; the delivered cloud keeps every 2 cm voxel
 split:
   mode: all_clear
 export:
